@@ -157,11 +157,9 @@ def calculate_bill(
     if peak_kwh is None:
         total_peak = 0.0
         peak_rate, offpeak_rate = 0.0, rates.general[tier]
-        nem_peak_rate, nem_offpeak_rate = 0.0, rates.general[0]
     else:
         total_peak = max(0.0, min(peak_kwh, import_kwh))
         peak_rate, offpeak_rate = rates.tou_peak[tier], rates.tou_offpeak[tier]
-        nem_peak_rate, nem_offpeak_rate = rates.tou_peak[0], rates.tou_offpeak[0]
 
     # Months with one common threshold are charged as one block of usage.
     if len({month.rule.threshold for month in months}) == 1:
@@ -217,6 +215,11 @@ def calculate_bill(
         _money((taxable + retail) * SERVICE_TAX_RATE) if chargeable_days else 0.0
     )
 
+    # Each line is rounded on its own, so on a few Wh the incentive alone can
+    # round to a sen while every charge rounds to 0. It never exceeds the charges.
+    other_charges = sum(charges.values()) - charges["ict"] + afa + retail
+    charges["ict"] = max(charges["ict"], -other_charges)
+
     before_tax = _money(sum(charges.values()) + afa + retail)
     kwtbb = (
         _money(sum(charges.values()) * KWTBB_RATE)
@@ -224,12 +227,12 @@ def calculate_bill(
         else 0.0
     )
 
-    # Solar export is credited at the lower-tier rates, never below zero charges
-    # and never against the taxes.
+    # Solar export is credited at the rates the import is charged at, never below
+    # zero charges and never against the taxes.
     export_peak = min(total_peak, export_kwh)
     export_offpeak = export_kwh - export_peak
-    nem_peak = -export_peak * nem_peak_rate
-    nem_offpeak = -export_offpeak * nem_offpeak_rate
+    nem_peak = -export_peak * peak_rate
+    nem_offpeak = -export_offpeak * offpeak_rate
     nem_capacity = -export_kwh * rates.capacity
     nem_network = -export_kwh * rates.network
     nem_ict = -export_kwh * incentive
