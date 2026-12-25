@@ -388,9 +388,7 @@ Monthly Export: {coordinator.data.get('export_energy', 0):.2f} kWh
             
             coordinator: TNBDataCoordinator = coordinator_data["coordinator"]
             nem_balance = call.data["nem_balance_kwh"]
-            coordinator._nem_credit_balance_kwh = nem_balance
-            await coordinator._save_monthly_data()
-            await coordinator.async_refresh()
+            await coordinator.async_calibrate_nem_balance(nem_balance)
             _LOGGER.info("NEM credit balance calibrated to %.4f kWh", nem_balance)
         
         hass.services.async_register(
@@ -505,6 +503,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             async_unregister(hass, webhook_id)
             _LOGGER.debug("Unregistered tariff webhook: %s", webhook_id)
         
+        if "coordinator" in entry_data:
+            entry_data["coordinator"].remove_notices()
+
         hass.data[DOMAIN].pop(entry.entry_id)
 
     return unload_ok

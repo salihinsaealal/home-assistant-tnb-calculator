@@ -33,7 +33,7 @@ async def async_setup_entry(
 
 
 class TNBAcceptSpikeButton(CoordinatorEntity, ButtonEntity):
-    """Button to force-accept a blocked spike reading and reset the baseline."""
+    """Button that ignores every impossible jump that waits for an answer."""
 
     _attr_icon = "mdi:lightning-bolt-circle"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
@@ -50,7 +50,7 @@ class TNBAcceptSpikeButton(CoordinatorEntity, ButtonEntity):
 
     @property
     def available(self) -> bool:
-        """Button is only pressable when a spike is currently blocked."""
+        """Button is only pressable while a jump waits for an answer."""
         if self.coordinator.data is None:
             return False
         return (
@@ -72,7 +72,7 @@ class TNBAcceptSpikeButton(CoordinatorEntity, ButtonEntity):
         }
 
     async def async_press(self) -> None:
-        """Handle button press — accept blocked spike reading and show the result."""
+        """Handle button press: ignore the jumps and show the result."""
         _LOGGER.info("Accept Spike Reading button pressed.")
         await self.coordinator.accept_spike_reading()
         await self.coordinator.async_refresh()

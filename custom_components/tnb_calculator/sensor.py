@@ -5,7 +5,7 @@ import logging
 import math
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlsplit
 
 import voluptuous as vol
@@ -19,7 +19,11 @@ from homeassistant.const import (
     UnitOfEnergy,
 )
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import config_validation as cv, device_registry as dr
+from homeassistant.helpers import (
+    config_validation as cv,
+    device_registry as dr,
+    issue_registry as ir,
+)
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -46,9 +50,6 @@ from .const import (
     DOMAIN,
     BASE_SENSOR_TYPES,
     TOU_SENSOR_TYPES,
-    MAX_DELTA_PER_INTERVAL,
-    MAX_CONSECUTIVE_REJECTIONS,
-    SPIKE_MIN_ELAPSED_MINUTES,
     # Tariff constants
     TARIFF_SOURCE_DEFAULT,
     TARIFF_SOURCE_MANUAL,
@@ -70,7 +71,16 @@ from .rates import (
     afa_for,
     threshold_for,
 )
-from .readings import MeterState, migrate
+from .readings import (
+    MeterState,
+    Pending,
+    Span,
+    allocate,
+    migrate,
+    resolve,
+    step,
+    to_kwh,
+)
 from .tariff import Bill, MonthRule, Rates, calculate_bill
 
 _LOGGER = logging.getLogger(__name__)
@@ -84,6 +94,13 @@ STORAGE_VERSION = 1
 STORAGE_KEY = "tnb_calculator_monthly_data"
 
 HOLIDAY_RETRY_DELAY = timedelta(hours=1)
+
+METERS = ("import", "export")
+# (peak, off-peak) kWh by meter and local day
+Shares = Dict[str, Dict[date, Tuple[float, float]]]
+# After a longer time than this the clock is probably wrong, so the cycles
+# in between are skipped instead of closed one by one.
+MAX_CATCH_UP = timedelta(days=366)
 
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
     {
@@ -257,7 +274,6 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._validation_errors: list[str] = []
         self._last_validation_status: str = "OK"
         self._nem_credit_balance_kwh: float = 0.0  # Persistent NEM excess rolling balance
-        self._spike_notification_sent: bool = False  # Track if spike notification was sent
         
         # Tariff overrides (loaded from storage, can be set via service)
         self._tariff_overrides: Dict[str, Any] = {
@@ -272,8 +288,11 @@ class TNBDataCoordinator(DataUpdateCoordinator):
 
         # Data that 4.5.0 does not know, stored under "ext"
         self._cycle: Cycle = new_cycle(dt_util.now().date(), self._billing_start_day)
-        # A meter is missing until _migrate_meters() has seen its unit.
+        # A meter is missing until its first reading.
         self._meters: Dict[str, MeterState] = {}
+        # The cycle that closed last, which late energy can still change:
+        # Cycle.to_dict() with "key" (its history entry), "nem_added" (its share
+        # of the NEM balance) and "nem_locked" (the user has set the balance since).
         self._closed: Optional[Dict[str, Any]] = None
         self._published: Published = BUILT_IN
         self._published_at: Optional[str] = None
@@ -472,6 +491,16 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 raise ValueError(f"expected text, got {type(data).__name__}")
             return data
 
+        def closed_cycle(data: Any) -> Dict[str, Any]:
+            Cycle.from_dict(data)
+            if (
+                not isinstance(data["key"], str)
+                or not _is_number(data["nem_added"])
+                or not isinstance(data["nem_locked"], bool)
+            ):
+                raise ValueError("unusable values")
+            return data
+
         cycle = read("cycle", ext.get("cycle"), Cycle.from_dict, None)
         if cycle is None:
             cycle = read(
@@ -484,12 +513,12 @@ class TNBDataCoordinator(DataUpdateCoordinator):
 
         meters = read("meters", ext.get("meters"), mapping, {})
         self._meters = {}
-        for prefix in ("import", "export"):
+        for prefix in METERS:
             meter = read(f"{prefix} meter", meters.get(prefix), MeterState.from_dict, None)
             if meter is not None:
                 self._meters[prefix] = meter
 
-        self._closed = read("closed cycle", ext.get("closed"), mapping, None)
+        self._closed = read("closed cycle", ext.get("closed"), closed_cycle, None)
         self._published = read(
             "published rates", ext.get("published"), Published.from_dict, BUILT_IN
         )
@@ -682,79 +711,13 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             if self._tou_enabled:
                 is_holiday = await self._is_holiday(now)
 
+            # Notes a missing or unavailable import meter in the validation status.
+            self._get_entity_state(self._import_entity, "Import entity", is_optional=False)
+
             # Nothing below waits until the data is saved, so a service call
             # cannot save a new baseline without the energy that belongs to it.
-            self._migrate_meters()
-
-            import_total = self._get_entity_state(self._import_entity, "Import entity", is_optional=False)
-            export_total = self._get_entity_state(self._export_entity, "Export entity", is_optional=True)
-
-            if not hasattr(self, "_monthly_data") or self._month_changed(now):
-                self._monthly_data = self._create_month_bucket(now)
-
-            # Check and reset daily data if day changed
-            if not hasattr(self, "_daily_data") or self._day_changed(now):
-                self._daily_data = self._create_day_bucket(now)
-
-            # Skip sensors without a reading: _get_entity_state() returns 0.0 for
-            # them, which would look like a meter reset.
-            previous_monthly_data = dict(self._monthly_data)
-            import_delta = (
-                self._compute_delta(import_total, "import_last")
-                if self._has_reading(self._import_entity)
-                else 0.0
-            )
-            export_delta = (
-                self._compute_delta(export_total, "export_last")
-                if self._has_reading(self._export_entity)
-                else 0.0
-            )
-
-            # Get last update timestamp for boundary-aware daily split
-            last_update_ts_str = self._daily_data.get("last_update_ts")
-            if last_update_ts_str:
-                try:
-                    last_update_ts = dt_util.parse_datetime(last_update_ts_str)
-                except (ValueError, TypeError):
-                    last_update_ts = now
-            else:
-                last_update_ts = now
-
-            data_changed = self._monthly_data != previous_monthly_data
-            if import_delta > 0:
-                # Update monthly totals (unchanged logic)
-                self._monthly_data["import_total"] += import_delta
-                if self._tou_enabled:
-                    if self._is_peak_period(now, is_holiday):
-                        self._monthly_data["import_peak"] += import_delta
-                    else:
-                        self._monthly_data["import_offpeak"] += import_delta
-                
-                # Update daily totals using delta-based accumulation
-                self._daily_data["import_total"] = self._daily_data.get("import_total", 0.0) + import_delta
-                
-                # Split delta into peak/off-peak using boundary-aware logic
-                if self._tou_enabled:
-                    peak_delta, offpeak_delta = self._split_delta_by_period(
-                        import_delta, last_update_ts, now, is_holiday
-                    )
-                    self._daily_data["import_peak"] = self._daily_data.get("import_peak", 0.0) + peak_delta
-                    self._daily_data["import_offpeak"] = self._daily_data.get("import_offpeak", 0.0) + offpeak_delta
-                
-                data_changed = True
-
-            if export_delta > 0:
-                # Update monthly export (unchanged)
-                self._monthly_data["export_total"] += export_delta
-                # Update daily export using delta-based accumulation
-                self._daily_data["export_total"] = self._daily_data.get("export_total", 0.0) + export_delta
-                data_changed = True
-
-            # Start of the next interval for the split. It stays put while no meter
-            # reports, so energy used meanwhile is spread over that whole time.
-            if data_changed:
-                self._daily_data["last_update_ts"] = now.isoformat()
-
+            self._take_readings(now)
+            self._update_notices()
             await self._save_monthly_data(only_changes=True)
 
             self._state["timestamp"] = now
@@ -935,70 +898,12 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             self._last_successful_update = now
 
             # Spike detection status (for button entity and sensor attributes)
-            result["import_spike_blocked"] = self._monthly_data.get("import_spike_blocked", False)
-            result["export_spike_blocked"] = self._monthly_data.get("export_spike_blocked", False)
-            result["import_spike_blocked_value"] = self._monthly_data.get("import_spike_blocked_value", 0.0)
-            result["export_spike_blocked_value"] = self._monthly_data.get("export_spike_blocked_value", 0.0)
-            result["import_consecutive_rejections"] = self._monthly_data.get("import_consecutive_rejections", 0)
-            result["export_consecutive_rejections"] = self._monthly_data.get("export_consecutive_rejections", 0)
-            result["spike_detected"] = (
-                "on"
-                if (
-                    self._monthly_data.get("import_spike_blocked", False)
-                    or self._monthly_data.get("export_spike_blocked", False)
-                )
-                else "off"
-            )
-
-            # Persistent notification: alert user when spike is first detected
-            spike_active = (
-                self._monthly_data.get("import_spike_blocked", False)
-                or self._monthly_data.get("export_spike_blocked", False)
-            )
-
-            if spike_active and not self._spike_notification_sent:
-                self._spike_notification_sent = True
-                import_blocked = self._monthly_data.get("import_spike_blocked", False)
-                export_blocked = self._monthly_data.get("export_spike_blocked", False)
-                import_blocked_val = self._monthly_data.get("import_spike_blocked_value", 0.0)
-                export_blocked_val = self._monthly_data.get("export_spike_blocked_value", 0.0)
-                import_rejections = self._monthly_data.get("import_consecutive_rejections", 0)
-                lines = []
-                if import_blocked:
-                    lines.append(f"**Import blocked:** Yes — {import_blocked_val:.1f} kWh pending")
-                if export_blocked:
-                    lines.append(f"**Export blocked:** Yes — {export_blocked_val:.1f} kWh pending")
-                lines.append(f"**Rejections:** {import_rejections}")
-                lines.append("")
-                lines.append("The system will auto-recover after 3 rejections (~15 min).")
-                lines.append("Or go to **Settings → Devices & Services → TNB Calculator → Diagnostics**")
-                lines.append("and press **Accept Spike Reading** to resolve immediately.")
-                self.hass.async_create_task(
-                    self.hass.services.async_call(
-                        "persistent_notification",
-                        "create",
-                        {
-                            "title": "TNB Calculator — Spike Detected",
-                            "message": "\n".join(lines),
-                            "notification_id": "tnb_spike_detected",
-                        },
-                    )
-                )
-                _LOGGER.warning(
-                    "Spike notification sent: import_blocked=%s (%.2f kWh), export_blocked=%s (%.2f kWh)",
-                    import_blocked, import_blocked_val, export_blocked, export_blocked_val,
-                )
-
-            elif not spike_active and self._spike_notification_sent:
-                self._spike_notification_sent = False
-                self.hass.async_create_task(
-                    self.hass.services.async_call(
-                        "persistent_notification",
-                        "dismiss",
-                        {"notification_id": "tnb_spike_detected"},
-                    )
-                )
-                _LOGGER.info("Spike resolved — notification dismissed.")
+            pending = {meter: self.pending_jump(meter) for meter in METERS}
+            for meter, jump in pending.items():
+                result[f"{meter}_spike_blocked"] = jump is not None
+                result[f"{meter}_spike_blocked_value"] = jump.to_value if jump else 0.0
+                result[f"{meter}_consecutive_rejections"] = jump.checks if jump else 0
+            result["spike_detected"] = "on" if any(pending.values()) else "off"
 
             return result
 
@@ -1727,162 +1632,296 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 self._add_validation_error(source, f"entity '{entity_id}' reported non-numeric state '{state.state}'")
             return 0.0
 
-    def _has_reading(self, entity_id: Optional[str]) -> bool:
-        """Return True if the entity currently reports a finite number."""
-        state = self.hass.states.get(entity_id) if entity_id else None
-        if state is None:
-            return False
-        try:
-            return math.isfinite(float(state.state))
-        except (ValueError, TypeError):
-            return False
-
     def _meter_entities(self) -> Dict[str, str]:
         """Return the configured source sensors by meter."""
         entities = {"import": self._import_entity, "export": self._export_entity}
         return {prefix: entity_id for prefix, entity_id in entities.items() if entity_id}
 
-    def _migrate_meters(self) -> None:
-        """Build the state of each meter that has none from the 4.5.0 fields.
+    # =========================================================================
+    # METER READINGS, DAYS AND BILLING CYCLES
+    #
+    # Nothing here waits, so new baselines and the energy that belongs to them
+    # are always saved together.
+    # =========================================================================
 
-        That needs the meter's unit, so one that is still unavailable is tried
-        again at the next update.
-
-        _compute_delta() still does the counting, so a state stays as migrated
-        and falls behind the "*_last" fields.
-        """
+    def _take_readings(self, now: datetime) -> None:
+        """Read each meter, and add its new energy to the days and cycles it was used in."""
+        before = dict(self._meters)
+        shares: Shares = {}
+        units: Dict[str, Optional[str]] = {}
         for prefix, entity_id in self._meter_entities().items():
-            if prefix in self._meters or not self._has_reading(entity_id):
-                continue
-            unit = self.hass.states.get(entity_id).attributes.get(ATTR_UNIT_OF_MEASUREMENT)
-            if unit is None:
-                continue
-            month = getattr(self, "_monthly_data", {})
-            self._meters[prefix] = migrate(month, prefix, entity_id, unit)
+            meter = self._meters.get(prefix)
+            if meter is not None and meter.entity_id != entity_id:
+                _LOGGER.info("The %s meter is now %s: starting from its next reading", prefix, entity_id)
+                meter = self._meters[prefix] = MeterState(entity_id)
+                getattr(self, "_monthly_data", {}).pop(f"{prefix}_last", None)
 
-    def _month_changed(self, now: datetime) -> bool:
-        """Move on to the billing cycle of today and archive the finished one, if needed."""
+            source = self.hass.states.get(entity_id)
+            unit = source.attributes.get(ATTR_UNIT_OF_MEASUREMENT) if source else None
+            reading = to_kwh(source.state, unit) if source else None
+            if reading is None:
+                continue
+            if meter is None:
+                # The 4.5.0 fields can only be judged once the unit is known.
+                # Without a unit, the reading is taken as kWh and becomes the baseline.
+                meter = migrate(getattr(self, "_monthly_data", {}), prefix, entity_id, unit)
+            self._meters[prefix], spans = step(meter, reading, now)
+            shares[prefix] = self._share_out(spans)
+            units[prefix] = unit
+            self._log_reading(prefix, meter, self._meters[prefix])
+
+        self._add_usage(now, shares)
+
+        for prefix, unit in units.items():
+            self._write_450_baseline(prefix, unit)
+        self._write_450_spike_fields()
+        if self._meters != before:
+            # 4.5.0 splits the next energy of the day from here.
+            self._daily_data["last_update_ts"] = now.isoformat()
+
+    def _log_reading(self, prefix: str, old: MeterState, new: MeterState) -> None:
+        """Log a jump or a reset when it is first seen."""
+        if new.pending and (old.pending is None or new.pending.kwh != old.pending.kwh):
+            _LOGGER.warning(
+                "The %s meter jumped from %.3f to %.3f kWh. %.3f kWh is set aside; "
+                "later usage is counted as normal",
+                prefix, new.pending.from_value, new.pending.to_value, new.pending.kwh,
+            )
+        if new.reset and (old.reset is None or new.reset.at != old.reset.at):
+            _LOGGER.info(
+                "The %s meter was reset from %.3f to %.3f kWh",
+                prefix, new.reset.old_last, new.reset.level,
+            )
+
+    def _share_out(self, spans: List[Span]) -> Dict[date, Tuple[float, float]]:
+        """Return the (peak, off-peak) kWh of each local day."""
+        days: Dict[date, Tuple[float, float]] = {}
+        for span in spans:
+            # A stored time can be from before a change of the time zone.
+            local = Span(span.kwh, dt_util.as_local(span.start), dt_util.as_local(span.end))
+            for day, (peak, offpeak) in allocate(local, self._is_holiday_date).items():
+                old = days.get(day, (0.0, 0.0))
+                days[day] = (old[0] + peak, old[1] + offpeak)
+        return days
+
+    def _add_usage(self, now: datetime, shares: Shares) -> None:
+        """Add energy to its days and cycles; first move on to today's day and cycle."""
         today = now.date()
-        if not hasattr(self, "_monthly_data"):
-            self._cycle = new_cycle(today, self._billing_start_day)
-            return True
+        if self._day_changed(now):
+            self._daily_data = self._create_day_bucket(now)
+        self._add_energy(
+            self._daily_data,
+            {prefix: days[today] for prefix, days in shares.items() if today in days},
+        )
 
+        has_data = hasattr(self, "_monthly_data")
         # A day before the start can be a changed time zone. Anything earlier
         # means the clock was wrong when the cycle started.
-        month_changed = not (
-            self._cycle.start - timedelta(days=1) <= today <= self._cycle.end
-        )
-        
-        if month_changed:
-            # Calculate current month's NEM excess before archiving
-            monthly_import = self._monthly_data.get("import_total", 0)
-            monthly_export = self._monthly_data.get("export_total", 0)
-            monthly_peak = self._monthly_data.get("import_peak", 0)
-            monthly_offpeak = self._monthly_data.get("import_offpeak", 0)
-            
-            current_month_nem_excess = 0.0
-            if self._tou_enabled:
-                tou_result = self._calculate_tou_costs(
-                    monthly_peak, monthly_offpeak, monthly_export, as_of=self._cycle.end
-                )
-                current_month_nem_excess = tou_result.get("nem_excess_kwh", 0.0)
-            else:
-                non_tou_result = self._calculate_non_tou_costs(
-                    monthly_import, monthly_export, as_of=self._cycle.end
-                )
-                current_month_nem_excess = non_tou_result.get("nem_excess_kwh", 0.0)
-            
-            # Roll current month's excess into persistent NEM balance
-            if current_month_nem_excess > 0:
-                self._nem_credit_balance_kwh += current_month_nem_excess
-                _LOGGER.info("NEM excess of %.4f kWh added to persistent balance (new total: %.4f kWh)",
-                            current_month_nem_excess, self._nem_credit_balance_kwh)
-            
-            # Save completed month to historical data before reset
-            month_key = f"{self._monthly_data['year']}-{self._monthly_data['month']:02d}"
-            self._historical_months[month_key] = {
-                "total_kwh": monthly_import,
-                "total_cost": self._last_calculated_cost,
-                "peak_kwh": monthly_peak,
-                "offpeak_kwh": monthly_offpeak,
-                "export_kwh": monthly_export,
-                "nem_excess_kwh": current_month_nem_excess,
-                "actual_cost": self._monthly_data.get("actual_cost"),
-                "billing_start_day": self._cycle.active_day,
-            }
-            
-            # Keep only last 12 months
-            if len(self._historical_months) > 12:
-                oldest_keys = sorted(self._historical_months.keys())[:-12]
-                for old_key in oldest_keys:
-                    del self._historical_months[old_key]
-            
-            _LOGGER.info("Saved month %s to historical data: %.2f kWh, RM %.2f",
-                        month_key,
-                        self._historical_months[month_key]["total_kwh"],
-                        self._historical_months[month_key]["total_cost"])
-
-            if today < self._cycle.start:
+        too_early = today < self._cycle.start - timedelta(days=1)
+        if not has_data:
+            # The cycle's totals are lost, so there is nothing to archive.
+            if too_early or today > self._cycle.end:
                 self._cycle = new_cycle(today, self._billing_start_day)
-            while today > self._cycle.end:
-                self._cycle = next_cycle(self._cycle)
-        
-        return month_changed
+            self._monthly_data = self._create_month_bucket(now)
+        elif too_early:
+            self._close_cycle()
+            self._closed = None  # it lies in the future
+            self._cycle = new_cycle(today, self._billing_start_day)
+            self._monthly_data = self._create_month_bucket(now, self._monthly_data)
 
-    def _create_month_bucket(self, now: datetime) -> Dict[str, Any]:
-        """Create new monthly data bucket for the current billing cycle.
-        
-        Preserves last known sensor baselines when sensors are temporarily unavailable
-        (e.g., during integration reload, router reconnect, etc.) to prevent baseline corruption.
+        was_running = True
+        while today > self._cycle.end:
+            self._book(shares, self._cycle.end)
+            self._close_cycle(keep_empty=was_running)
+            was_running = False
+            if today - self._cycle.end > MAX_CATCH_UP:
+                self._cycle = new_cycle(today, self._cycle.configured_day)
+            else:
+                self._cycle = next_cycle(self._cycle)
+            self._monthly_data = self._create_month_bucket(now, self._monthly_data)
+        self._book(shares, date.max)
+
+    def _book(self, shares: Shares, until: date) -> None:
+        """Move the shares up to a day into the current cycle, or an older one.
+
+        Only the cycle that has just closed can still change. It takes the
+        shares of all days before the current cycle.
         """
-        # Get current sensor readings
-        import_reading = self._get_entity_state(self._import_entity, "Import entity", is_optional=False)
-        export_reading = self._get_entity_state(self._export_entity, "Export entity", is_optional=True)
-        
-        # Preserve last known good baseline if sensor is unavailable (returns 0)
-        # This prevents baseline corruption during integration reconnects/restarts
-        if hasattr(self, "_monthly_data") and self._monthly_data:
-            # If sensor returns 0 but we have a non-zero baseline, preserve the old baseline
-            old_import_last = self._monthly_data.get("import_last", 0.0)
-            old_export_last = self._monthly_data.get("export_last", 0.0)
-            
-            if import_reading == 0.0 and old_import_last > 0.0:
-                _LOGGER.warning(
-                    "Import sensor unavailable during month bucket creation (would return 0). "
-                    "Preserving last known baseline: %.3f kWh to prevent baseline corruption.",
-                    old_import_last
-                )
-                import_reading = old_import_last
-            
-            if export_reading == 0.0 and old_export_last > 0.0:
-                _LOGGER.warning(
-                    "Export sensor unavailable during month bucket creation (would return 0). "
-                    "Preserving last known baseline: %.3f kWh to prevent baseline corruption.",
-                    old_export_last
-                )
-                export_reading = old_export_last
-        
-        now_ts = now.isoformat()
+        older: Dict[str, Tuple[float, float]] = {}
+        current: Dict[str, Tuple[float, float]] = {}
+        for prefix, days in shares.items():
+            for day in [day for day in days if day <= until]:
+                target = older if self._closed and day < self._cycle.start else current
+                peak, offpeak = days.pop(day)
+                old = target.get(prefix, (0.0, 0.0))
+                target[prefix] = (old[0] + peak, old[1] + offpeak)
+        if older:
+            self._amend_closed_cycle(older)
+        self._add_energy(self._monthly_data, current)
+
+    def _add_energy(self, totals: Dict[str, Any], energy: Dict[str, Tuple[float, float]]) -> None:
+        """Add (peak, off-peak) kWh by meter to the month or day totals."""
+        for prefix, (peak, offpeak) in energy.items():
+            amounts = {f"{prefix}_total": peak + offpeak}
+            if prefix == "import" and self._tou_enabled:
+                amounts |= {"import_peak": peak, "import_offpeak": offpeak}
+            for key, kwh in amounts.items():
+                totals[key] = totals.get(key, 0.0) + kwh
+
+    def _is_split(self, usage: Dict[str, Any]) -> bool:
+        """Whether a cycle's import is all divided into peak and off-peak.
+
+        It is not when ToU was off during the cycle, or part of it.
+        """
+        if not self._tou_enabled:
+            return False
+        split = usage["peak_kwh"] + usage["offpeak_kwh"]
+        return usage["total_kwh"] < 0.05 or abs(usage["total_kwh"] - split) < 0.05
+
+    def _bill_of(self, cycle: Cycle, usage: Dict[str, Any]) -> Dict[str, float]:
+        """Return the cost and NEM excess of a whole cycle, for its history entry."""
+        if self._is_split(usage):
+            costs = self._calculate_tou_costs(
+                usage["peak_kwh"], usage["offpeak_kwh"], usage["export_kwh"],
+                cycle=cycle, as_of=cycle.end,
+            )
+        else:
+            costs = self._calculate_non_tou_costs(
+                usage["total_kwh"], usage["export_kwh"], cycle=cycle, as_of=cycle.end
+            )
         return {
-            "month": now.month,  # Keep calendar month for reference
-            "year": now.year,
-            "billing_month": self._cycle.start.month,  # Actual billing period
+            "total_cost": costs["total_cost"],
+            "nem_excess_kwh": costs["nem_excess_kwh"],
+        }
+
+    def _history_entry(
+        self, cycle: Cycle, usage: Dict[str, float], actual_cost: Optional[float] = None
+    ) -> Dict[str, Any]:
+        """Return the history entry of a cycle."""
+        return {
+            **usage,
+            **self._bill_of(cycle, usage),
+            "actual_cost": actual_cost,
+            "billing_start_day": cycle.active_day,
+            "start": cycle.start.isoformat(),
+            "end": cycle.end.isoformat(),
+        }
+
+    def _close_cycle(self, keep_empty: bool = True) -> None:
+        """Archive the current cycle and carry its NEM excess over."""
+        cycle, month = self._cycle, self._monthly_data
+        entry = self._history_entry(
+            cycle,
+            {
+                "total_kwh": month.get("import_total", 0.0),
+                "peak_kwh": month.get("import_peak", 0.0),
+                "offpeak_kwh": month.get("import_offpeak", 0.0),
+                "export_kwh": month.get("export_total", 0.0),
+            },
+            month.get("actual_cost"),
+        )
+        excess = entry["nem_excess_kwh"]
+        self._nem_credit_balance_kwh += excess
+
+        # Two cycles can start in one month after the billing day is changed.
+        key = f"{cycle.start:%Y-%m}"
+        if key in self._historical_months:
+            key = cycle.start.isoformat()
+        self._closed = {
+            **cycle.to_dict(),
+            "key": key,
+            "nem_added": excess,
+            "nem_locked": False,
+        }
+        # A cycle that passed while Home Assistant was off, without any usage
+        # found, is not stored: empty months would push real ones out.
+        if keep_empty or entry["total_kwh"] or entry["export_kwh"]:
+            self._store_history(key, entry)
+        _LOGGER.info(
+            "Closed the billing cycle %s to %s: %.2f kWh, RM %.2f, %.4f kWh NEM excess",
+            cycle.start, cycle.end, entry["total_kwh"], entry["total_cost"], excess,
+        )
+
+    def _amend_closed_cycle(self, energy: Dict[str, Tuple[float, float]]) -> None:
+        """Add late energy to the cycle that has just closed, and bill it again."""
+        closed = self._closed
+        cycle = Cycle.from_dict(closed)
+        old = self._historical_months.get(closed["key"], {})
+        usage = {
+            key: old.get(key, 0.0)
+            for key in ("total_kwh", "peak_kwh", "offpeak_kwh", "export_kwh")
+        }
+        split = self._is_split(usage)
+        peak, offpeak = energy.get("import", (0.0, 0.0))
+        usage["total_kwh"] += peak + offpeak
+        if split:
+            usage["peak_kwh"] += peak
+            usage["offpeak_kwh"] += offpeak
+        usage["export_kwh"] += sum(energy.get("export", (0.0, 0.0)))
+
+        entry = {**old, **self._history_entry(cycle, usage, old.get("actual_cost"))}
+        self._store_history(closed["key"], entry)
+        excess = entry["nem_excess_kwh"]
+        if not closed["nem_locked"]:
+            self._nem_credit_balance_kwh = max(
+                0.0, self._nem_credit_balance_kwh + excess - closed["nem_added"]
+            )
+        self._closed = {**closed, "nem_added": excess}
+        _LOGGER.info(
+            "Added late energy to the billing cycle %s to %s: now %.2f kWh, RM %.2f",
+            cycle.start, cycle.end, entry["total_kwh"], entry["total_cost"],
+        )
+
+    def _store_history(self, key: str, entry: Dict[str, Any]) -> None:
+        """Store a history entry and keep the last 12."""
+        self._historical_months[key] = entry
+        for old_key in sorted(self._historical_months)[:-12]:
+            del self._historical_months[old_key]
+
+    async def async_calibrate_nem_balance(self, balance_kwh: float) -> None:
+        """Set the NEM balance. Late energy of the closed cycle no longer changes it."""
+        self._nem_credit_balance_kwh = balance_kwh
+        if self._closed:
+            self._closed = {**self._closed, "nem_locked": True}
+        await self._save_monthly_data()
+        await self.async_refresh()
+
+    def _write_450_baseline(self, prefix: str, unit: Optional[str]) -> None:
+        """Store a meter's baseline as 4.5.0 does, in the meter's own unit."""
+        meter = self._meters[prefix]
+        factor = {"Wh": 1000, "MWh": 0.001}.get(unit, 1)
+        self._monthly_data[f"{prefix}_last"] = meter.last * factor
+        self._monthly_data[f"{prefix}_last_ts"] = meter.moved_at.isoformat()
+
+    def _write_450_spike_fields(self) -> None:
+        """Store pending jumps in the 4.5.0 fields. 4.5.0 clears them at its next reading."""
+        for prefix in METERS:
+            pending = self.pending_jump(prefix)
+            self._monthly_data |= {
+                f"{prefix}_spike_blocked": pending is not None,
+                f"{prefix}_spike_blocked_value": pending.to_value if pending else 0.0,
+                f"{prefix}_consecutive_rejections": pending.checks if pending else 0,
+            }
+
+    def _create_month_bucket(
+        self, now: datetime, previous: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """Create the totals of the current billing cycle.
+
+        The 4.5.0 meter fields move on from the previous bucket. A meter without
+        a reading so far has no "*_last"; 4.5.0 then starts from its next one.
+        """
+        bucket = {
+            # The start of the cycle: 4.5.0 names the history entry after it.
+            "month": self._cycle.start.month,
+            "year": self._cycle.start.year,
+            "billing_month": self._cycle.start.month,
             "billing_year": self._cycle.start.year,
             "billing_start_day": self._cycle.active_day,
             "import_total": 0.0,
             "export_total": 0.0,
             "import_peak": 0.0,
             "import_offpeak": 0.0,
-            "import_last": import_reading,
-            "export_last": export_reading,
-            "import_last_ts": now_ts,
-            "export_last_ts": now_ts,
-            "import_consecutive_rejections": 0,
-            "export_consecutive_rejections": 0,
-            "import_spike_blocked": False,
-            "export_spike_blocked": False,
-            "import_spike_blocked_value": 0.0,
-            "export_spike_blocked_value": 0.0,
             "calibration": {
                 "import_baseline": 0.0,
                 "peak_baseline": 0.0,
@@ -1892,186 +1931,108 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 "distribution_method": None,
             },
         }
+        previous = previous or {}
+        for prefix in METERS:
+            if f"{prefix}_last" in previous:
+                bucket[f"{prefix}_last"] = previous[f"{prefix}_last"]
+            bucket |= {
+                f"{prefix}_last_ts": previous.get(f"{prefix}_last_ts", now.isoformat()),
+                f"{prefix}_spike_blocked": False,
+                f"{prefix}_spike_blocked_value": 0.0,
+                f"{prefix}_consecutive_rejections": 0,
+            }
+        return bucket
 
     def _day_changed(self, now: datetime) -> bool:
-        """Check if day changed and reset daily data if needed."""
-        if not hasattr(self, "_daily_data") or not self._daily_data:
-            return True
-        
-        day_changed = now.date().isoformat() != self._daily_data.get("date")
-        
-        if day_changed:
-            _LOGGER.info("Day changed from %s to %s, resetting daily counters",
-                        self._daily_data.get("date"), now.date().isoformat())
-        
-        return day_changed
+        """Whether the daily totals are missing or of another day."""
+        return self._daily_data.get("date") != now.date().isoformat()
 
     def _create_day_bucket(self, now: datetime) -> Dict[str, Any]:
-        """Create new daily data bucket.
-        
-        Daily totals are accumulated via deltas (like monthly), ensuring:
-        - import_peak + import_offpeak == import_total (within rounding)
-        - Accurate ToU split based on actual usage timing
-        """
+        """Create new daily data bucket."""
         return {
             "date": now.date().isoformat(),
             "import_total": 0.0,
             "export_total": 0.0,
             "import_peak": 0.0,
             "import_offpeak": 0.0,
-            "last_update_ts": now.isoformat(),  # For boundary-aware delta splitting
+            "last_update_ts": now.isoformat(),  # only 4.5.0 reads it
         }
 
-    def _compute_delta(self, current_value: float, last_key: str) -> float:
-        """Compute delta from last reading, handling meter resets, offline gaps and spikes.
+    # =========================================================================
+    # PENDING JUMPS
+    # =========================================================================
 
-        Three-layer spike recovery:
-        - Layer 1: Time-aware threshold — scales allowed delta by elapsed time since last
-          accepted reading. Handles sensor going offline then reconnecting.
-        - Layer 2: Consecutive rejection counter — after MAX_CONSECUTIVE_REJECTIONS,
-          silently resets baseline to current value (delta=0). Breaks infinite rejection.
-        - Layer 3: Spike-blocked flag — signals user-visible indicator and manual override.
-        """
-        if not hasattr(self, "_monthly_data"):
-            return 0.0
+    def pending_jump(self, meter: str) -> Optional[Pending]:
+        """Return the impossible jump of a configured meter that waits for an answer."""
+        state = self._meters.get(meter)
+        if state is None or state.entity_id != self._meter_entities().get(meter):
+            return None
+        return state.pending
 
-        # Derive associated field names from last_key (e.g. "import_last" or "export_last")
-        prefix = "import" if "import" in last_key else "export"
-        ts_key = f"{prefix}_last_ts"
-        rejections_key = f"{prefix}_consecutive_rejections"
-        blocked_key = f"{prefix}_spike_blocked"
-        blocked_val_key = f"{prefix}_spike_blocked_value"
+    def jump_placeholders(self, meter: str, pending: Pending) -> Dict[str, str]:
+        """Return the values in the text of the repair notice."""
+        return {
+            "meter": f"{meter.capitalize()} meter",
+            "kwh": f"{pending.kwh:.1f}",
+            "before": f"{pending.from_value:.1f}",
+            "after": f"{pending.to_value:.1f}",
+            "time": f"{dt_util.as_local(pending.end):%d %b %Y, %H:%M}",
+        }
 
-        last_value = self._monthly_data.get(last_key, current_value)
-        delta = current_value - last_value
-
-        # ── Case 1: Meter reset (negative delta) ──────────────────────────────
-        if delta < 0:
-            _LOGGER.warning(
-                "Meter reset detected for %s: previous=%.3f, current=%.3f. "
-                "Treating current value as new baseline (delta=0 for this interval).",
-                last_key,
-                last_value,
-                current_value,
+    def _update_notices(self) -> None:
+        """Make the repair notices match the pending jumps."""
+        for meter in METERS:
+            issue_id = f"pending_jump_{self._entry_id}_{meter}"
+            pending = self.pending_jump(meter)
+            if pending is None or not pending.confirmed:
+                ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+                continue
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                data={"entry_id": self._entry_id, "meter": meter},
+                is_fixable=True,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="pending_jump",
+                translation_placeholders=self.jump_placeholders(meter, pending),
             )
-            self._monthly_data[last_key] = current_value
-            self._monthly_data[ts_key] = dt_util.now().isoformat()
-            self._monthly_data[rejections_key] = 0
-            self._monthly_data[blocked_key] = False
-            self._monthly_data[blocked_val_key] = 0.0
-            return 0.0
 
-        # ── Compute time-aware allowed threshold (Layer 1) ────────────────────
-        last_ts_str = self._monthly_data.get(ts_key)
-        now = dt_util.now()
-
-        elapsed_minutes = SPIKE_MIN_ELAPSED_MINUTES  # default: treat as one interval
-        if last_ts_str:
-            try:
-                last_ts = dt_util.parse_datetime(last_ts_str)
-                if last_ts:
-                    elapsed = (now - last_ts).total_seconds() / 60.0
-                    elapsed_minutes = max(elapsed, SPIKE_MIN_ELAPSED_MINUTES)
-            except (ValueError, TypeError):
-                pass
-
-        intervals_elapsed = elapsed_minutes / 5.0
-        allowed_delta = intervals_elapsed * MAX_DELTA_PER_INTERVAL
-
-        # ── Case 2: Delta within time-aware allowed range → accept ────────────
-        if delta <= allowed_delta:
-            self._monthly_data[last_key] = current_value
-            self._monthly_data[ts_key] = now.isoformat()
-            self._monthly_data[rejections_key] = 0
-            self._monthly_data[blocked_key] = False
-            self._monthly_data[blocked_val_key] = 0.0
-            if elapsed_minutes > SPIKE_MIN_ELAPSED_MINUTES + 0.1:
-                _LOGGER.info(
-                    "Accepted catch-up delta for %s: %.3f kWh over %.0f minutes "
-                    "(allowed up to %.3f kWh). Sensor was offline or delayed.",
-                    last_key, delta, elapsed_minutes, allowed_delta,
-                )
-            return delta
-
-        # ── Case 3: True spike (exceeds time-aware threshold) ────────────────
-        consecutive = self._monthly_data.get(rejections_key, 0) + 1
-        self._monthly_data[rejections_key] = consecutive
-        self._monthly_data[blocked_key] = True
-        self._monthly_data[blocked_val_key] = current_value
-
-        if consecutive >= MAX_CONSECUTIVE_REJECTIONS:
-            # Layer 2: Auto-recovery — reset baseline, discard delta
-            _LOGGER.warning(
-                "Spike auto-recovery for %s after %d consecutive rejections. "
-                "Resetting baseline to %.3f kWh (delta discarded). "
-                "Future readings will accumulate correctly from this point.",
-                last_key, consecutive, current_value,
+    def remove_notices(self) -> None:
+        """Remove the repair notices: nothing can answer them after an unload."""
+        for meter in METERS:
+            ir.async_delete_issue(
+                self.hass, DOMAIN, f"pending_jump_{self._entry_id}_{meter}"
             )
-            self._monthly_data[last_key] = current_value
-            self._monthly_data[ts_key] = now.isoformat()
-            self._monthly_data[rejections_key] = 0
-            self._monthly_data[blocked_key] = False
-            self._monthly_data[blocked_val_key] = 0.0
-            return 0.0
-        else:
-            # Still in rejection window — keep blocking
-            _LOGGER.warning(
-                "Spike detected for %s: delta=%.3f kWh exceeds time-aware threshold "
-                "of %.3f kWh (%.0f min elapsed, %d/%d rejections). "
-                "Previous=%.3f, Current=%.3f. Ignoring this reading. "
-                "Will auto-recover after %d more rejection(s).",
-                last_key, delta, allowed_delta, elapsed_minutes,
-                consecutive, MAX_CONSECUTIVE_REJECTIONS,
-                last_value, current_value,
-                MAX_CONSECUTIVE_REJECTIONS - consecutive,
-            )
-            return 0.0
+
+    def _resolve_pending(self, meter: str, count: bool) -> bool:
+        """Count or ignore a pending jump. Return False when there is none."""
+        pending = self.pending_jump(meter)
+        if pending is None:
+            return False
+        self._meters[meter], span = resolve(self._meters[meter], count)
+        self._add_usage(dt_util.now(), {meter: self._share_out([span] if span else [])})
+        self._write_450_spike_fields()
+        self._update_notices()
+        _LOGGER.info(
+            "The jump of %.3f kWh on the %s meter was %s",
+            pending.kwh, meter, "counted" if count else "ignored",
+        )
+        return True
+
+    async def async_resolve_pending(self, meter: str, count: bool) -> None:
+        """Answer the repair notice of a meter: count the jump, or ignore it."""
+        if self._resolve_pending(meter, count):
+            await self._save_monthly_data()
+            await self.async_refresh()
 
     async def accept_spike_reading(self) -> None:
-        """Force-accept the currently blocked spike reading as the new baseline.
-
-        Sets import_last and export_last to the blocked sensor values without
-        adding to monthly totals. Future readings will accumulate correctly
-        from this baseline. Called by the 'Accept Spike Reading' button entity.
-        """
-        if not hasattr(self, "_monthly_data"):
-            return
-
-        changed = False
-        now_ts = dt_util.now().isoformat()
-
-        for prefix in ("import", "export"):
-            blocked_key = f"{prefix}_spike_blocked"
-            blocked_val_key = f"{prefix}_spike_blocked_value"
-            last_key = f"{prefix}_last"
-            ts_key = f"{prefix}_last_ts"
-            rejections_key = f"{prefix}_consecutive_rejections"
-
-            if self._monthly_data.get(blocked_key, False):
-                blocked_value = self._monthly_data.get(blocked_val_key, 0.0)
-                if blocked_value > 0.0:
-                    _LOGGER.info(
-                        "User accepted spike reading for %s: resetting baseline "
-                        "to %.3f kWh (no energy added to totals).",
-                        last_key, blocked_value,
-                    )
-                    self._monthly_data[last_key] = blocked_value
-                    self._monthly_data[ts_key] = now_ts
-                    self._monthly_data[rejections_key] = 0
-                    self._monthly_data[blocked_key] = False
-                    self._monthly_data[blocked_val_key] = 0.0
-                    changed = True
-                else:
-                    # Blocked flag is set but value is 0 — just clear the flag
-                    self._monthly_data[blocked_key] = False
-                    self._monthly_data[blocked_val_key] = 0.0
-                    changed = True
-
-        if changed:
+        """Ignore every pending jump. The Accept Spike Reading button calls this."""
+        if any([self._resolve_pending(meter, count=False) for meter in METERS]):
             await self._save_monthly_data()
             # Note: caller (button.py async_press) refreshes the coordinator.
         else:
-            _LOGGER.info("accept_spike_reading: no blocked readings found, nothing to accept.")
+            _LOGGER.info("accept_spike_reading: there is no jump to ignore.")
 
     # =========================================================================
     # RATES AND THRESHOLD
@@ -2166,114 +2127,6 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         # Weekday 2PM-10PM is peak
         current_time = timestamp.time()
         return PEAK_START <= current_time < PEAK_END
-
-    def _split_delta_by_period(
-        self, 
-        delta_kwh: float, 
-        start_ts: datetime, 
-        end_ts: datetime, 
-        is_holiday: bool
-    ) -> Tuple[float, float]:
-        """Split an energy delta into peak and off-peak portions based on time interval.
-        
-        Handles boundary crossings (2PM, 10PM) by allocating delta proportionally
-        by time spent in each period. Assumes uniform usage rate within interval.
-        
-        Args:
-            delta_kwh: Total energy delta to split
-            start_ts: Start of the interval
-            end_ts: End of the interval
-            is_holiday: Whether the interval is during a holiday
-            
-        Returns:
-            Tuple of (peak_kwh, offpeak_kwh) where peak + offpeak == delta_kwh
-        """
-        if delta_kwh <= 0:
-            return (0.0, 0.0)
-        
-        # If holiday or weekend, all is off-peak
-        if is_holiday or start_ts.weekday() >= 5:
-            return (0.0, delta_kwh)
-        
-        # Edge case: end_ts before or equal to start_ts
-        if end_ts <= start_ts:
-            # Use end_ts period classification
-            if self._is_peak_period(end_ts, is_holiday):
-                return (delta_kwh, 0.0)
-            else:
-                return (0.0, delta_kwh)
-        
-        total_seconds = (end_ts - start_ts).total_seconds()
-        if total_seconds <= 0:
-            # Fallback: classify by end timestamp
-            if self._is_peak_period(end_ts, is_holiday):
-                return (delta_kwh, 0.0)
-            else:
-                return (0.0, delta_kwh)
-        
-        # Calculate seconds spent in peak vs off-peak
-        peak_seconds = 0.0
-        current = start_ts
-        
-        # Walk through the interval, finding boundary crossings
-        while current < end_ts:
-            # Find next boundary (2PM or 10PM on same day, or midnight)
-            current_date = current.date()
-            peak_start_dt = datetime.combine(current_date, PEAK_START)
-            peak_end_dt = datetime.combine(current_date, PEAK_END)
-            midnight_dt = datetime.combine(current_date + timedelta(days=1), time(0, 0))
-            
-            # Make datetimes timezone-aware if current is aware
-            if current.tzinfo is not None:
-                peak_start_dt = peak_start_dt.replace(tzinfo=current.tzinfo)
-                peak_end_dt = peak_end_dt.replace(tzinfo=current.tzinfo)
-                midnight_dt = midnight_dt.replace(tzinfo=current.tzinfo)
-            
-            # Determine if current moment is in peak
-            in_peak = self._is_peak_period(current, is_holiday)
-            
-            # Find the next boundary we might cross
-            if in_peak:
-                # Currently in peak, next boundary is peak_end or end_ts
-                next_boundary = min(peak_end_dt, end_ts)
-            else:
-                # Currently off-peak
-                if current.time() < PEAK_START:
-                    # Before peak window, next boundary is peak_start or end_ts
-                    next_boundary = min(peak_start_dt, end_ts)
-                else:
-                    # After peak window (>= 10PM), next boundary is midnight or end_ts
-                    next_boundary = min(midnight_dt, end_ts)
-            
-            # Ensure we don't go backwards
-            if next_boundary <= current:
-                next_boundary = end_ts
-            
-            # Calculate time in this segment
-            segment_seconds = (next_boundary - current).total_seconds()
-            if in_peak:
-                peak_seconds += segment_seconds
-            
-            current = next_boundary
-            
-            # Safety: if we somehow get stuck, break
-            if segment_seconds <= 0 and current < end_ts:
-                break
-        
-        # Calculate proportions
-        offpeak_seconds = total_seconds - peak_seconds
-        
-        if total_seconds > 0:
-            peak_kwh = delta_kwh * (peak_seconds / total_seconds)
-            offpeak_kwh = delta_kwh * (offpeak_seconds / total_seconds)
-        else:
-            # Fallback
-            if self._is_peak_period(end_ts, is_holiday):
-                peak_kwh, offpeak_kwh = delta_kwh, 0.0
-            else:
-                peak_kwh, offpeak_kwh = 0.0, delta_kwh
-        
-        return (peak_kwh, offpeak_kwh)
 
     def _round_currency(self, value: float) -> float:
         """Round currency to 2 decimal places."""
@@ -2408,17 +2261,11 @@ class TNBDataCoordinator(DataUpdateCoordinator):
     
     async def _is_holiday(self, timestamp: datetime) -> bool:
         """Check if the date is a holiday using cached data."""
-        if not self._api_key:
-            return False
-        
-        date_str = timestamp.strftime("%Y-%m-%d")
-        
-        # Check cache
-        if date_str in self._holiday_cache:
-            return self._holiday_cache[date_str]
-        
-        # Not in cache means it's not a holiday (already fetched all holidays for the year)
-        return False
+        return self._is_holiday_date(timestamp.date())
+
+    def _is_holiday_date(self, day: date) -> bool:
+        """Check a date in the cache, which holds this year and the previous one."""
+        return self._tou_enabled and self._holiday_cache.get(day.isoformat(), False)
 
     def _calculate_costs(
         self,

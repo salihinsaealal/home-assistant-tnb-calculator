@@ -1,0 +1,23 @@
+{
+  "issues": {
+    "pending_jump": {
+      "title": "{meter} jumped by {kwh} kWh",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "{meter} jumped by {kwh} kWh",
+            "description": "At {time} it went from {before} to {after} kWh, more than a home normally uses in that time. Recording continues as normal. Was this energy really used?\n\n*Count it* – add it to your usage. *Ignore it* – leave out this jump only.",
+            "menu_options": {
+              "count": "Count it",
+              "ignore": "Ignore it"
+            }
+          }
+        },
+        "abort": {
+          "resolved": "There is nothing left to answer. The jump was already dealt with, or the meter went back to its old reading.",
+          "not_loaded": "TNB Calculator is not running. Try again once it has started."
+        }
+      }
+    }
+  }
+}
