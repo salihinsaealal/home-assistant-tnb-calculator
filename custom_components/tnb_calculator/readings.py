@@ -24,6 +24,10 @@ MAX_AUTOMATIC_KWH = 1000.0
 
 CHECKS_TO_CONFIRM = 3
 LATE_RECOVERY = timedelta(hours=24)
+# A device can restore a slightly older total after a reboot. It may land this
+# far below the old level, and this share of the way back.
+SHORTFALL_KWH = 1.0
+SHORTFALL_SHARE = 0.1
 
 PEAK_START = time(14)
 PEAK_END = time(22)
@@ -218,6 +222,7 @@ def _rise(
     """Handle a reading at or above the baseline.
 
     `already` is energy counted while the meter was away from this baseline.
+    After undoing a jump or a reset, the reading can be slightly below it.
     """
     if _is_late_recovery(state, reading, now):
         already = state.reset.counted
@@ -229,16 +234,15 @@ def _rise(
         state = replace(state, pending=pending)
 
     rise = reading - state.last
+    if rise < -NOISE_KWH:  # came back slightly below the old level
+        return replace(state, last=reading, moved_at=now), []
     if rise < NOISE_KWH:
         return state, []
 
-    if rise - already > _allowance(state.moved_at, now) + NOISE_KWH:
-        if (
-            pending
-            and state.last < pending.from_value
-            and _is_old_level(state, reading, now)
-        ):
-            return _return_from_jump(state, reading, now)
+    impossible = rise - already > _allowance(state.moved_at, now) + NOISE_KWH
+    if _is_return_by_a_rise(state, reading, now, impossible):
+        return _return_from_jump(state, reading, now)
+    if impossible:
         return _set_aside(state, reading, now), []
 
     kwh = max(0.0, rise - already)
@@ -329,6 +333,25 @@ def _is_old_level(
     return -NOISE_KWH <= above <= limit + NOISE_KWH
 
 
+def _is_return_by_a_rise(
+    state: MeterState, reading: float, now: datetime, impossible: bool
+) -> bool:
+    """Whether a meter that jumped and was then reset is back before the jump."""
+    pending = state.pending
+    if pending is None:
+        return False
+    old = pending.from_value
+    if reading > old and not _is_old_level(state, reading, now):
+        return False
+    if impossible and state.last < old - NOISE_KWH <= reading:
+        return True
+    return (
+        state.reset is not None
+        and _reset_followed_jump(state.reset, pending)
+        and _climbs_back_at_once(state, reading, now, old)
+    )
+
+
 def _return_from_jump(
     state: MeterState, reading: float, now: datetime
 ) -> tuple[MeterState, list[Span]]:
@@ -353,13 +376,25 @@ def _is_late_recovery(state: MeterState, reading: float, now: datetime) -> bool:
     reset = state.reset
     return (
         reset is not None
-        and now - reset.at <= LATE_RECOVERY
-        # Otherwise the meter climbed back by normal usage, as one that resets
-        # every day does.
-        and reset.counted < (reset.old_last - reset.level) / 2
-        and state.last < reset.old_last - NOISE_KWH <= reading
+        and _climbs_back_at_once(state, reading, now, reset.old_last)
         and reading - reset.old_last
         <= _allowance(reset.old_moved_at, now) + NOISE_KWH
+    )
+
+
+def _climbs_back_at_once(
+    state: MeterState, reading: float, now: datetime, old: float
+) -> bool:
+    """Whether one step takes a recently reset meter back to an old level."""
+    reset = state.reset
+    climb = old - reset.level
+    lowest = old - min(SHORTFALL_KWH, SHORTFALL_SHARE * climb)
+    return (
+        now - reset.at <= LATE_RECOVERY
+        # Otherwise the meter climbed back by normal usage, as one that resets
+        # every day does.
+        and reset.counted < climb / 2
+        and state.last < lowest - NOISE_KWH <= reading
     )
 
 
