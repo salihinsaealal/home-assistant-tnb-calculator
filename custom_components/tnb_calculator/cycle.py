@@ -90,6 +90,18 @@ def from_450(month: Mapping[str, Any]) -> Cycle:
         raise ValueError(f"damaged billing period: {err!r}") from err
 
 
+def configured_day(value: Any) -> int:
+    """Return the billing start day from the configuration, or 1 if unusable.
+
+    The Configure form of 4.5.0 stored a float.
+    """
+    try:
+        day = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 1
+    return day if 1 <= day <= 31 else 1
+
+
 def _occurrence(year: int, month: int, day: int) -> date:
     """Return the billing start day in a month."""
     return date(year, month, min(day, calendar.monthrange(year, month)[1]))

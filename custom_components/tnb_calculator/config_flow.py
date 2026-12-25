@@ -1,5 +1,6 @@
 """Config flow for TNB Calculator integration."""
 import logging
+from collections.abc import Mapping
 from typing import Any, Dict, Optional
 
 import voluptuous as vol
@@ -13,6 +14,7 @@ from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_registry import async_get as async_get_entity_registry
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CALENDARIFIC_BASE_URL,
@@ -21,15 +23,27 @@ from .const import (
     CONF_EXPORT_ENTITY,
     CONF_IMPORT_ENTITY,
     CONF_BILLING_START_DAY,
+    CONF_REPLACED_EXPORT,
+    CONF_REPLACED_IMPORT,
     DOMAIN,
 )
+from .cycle import configured_day
+from .sensor import async_has_moved, storage_key
 
 _LOGGER = logging.getLogger(__name__)
 
 ALLOWED_DOMAINS = {"sensor", "utility_meter"}
 ALLOWED_DEVICE_CLASSES = {"energy"}
 ALLOWED_STATE_CLASSES = {"total", "total_increasing", "measurement"}
-ALLOWED_UNITS = {"kwh", "wh", "mwh"}
+
+
+def _is_allowed_unit(unit: Optional[str]) -> bool:
+    """Whether readings in this unit are converted to kWh correctly.
+
+    A sensor without a unit is taken as kWh. Case matters, because Home Assistant
+    also has mWh; only odd spellings of kWh are harmless.
+    """
+    return not unit or unit in ("Wh", "MWh") or unit.lower() == "kwh"
 
 
 async def async_validate_energy_entity(
@@ -88,8 +102,7 @@ async def async_validate_energy_entity(
             return "entity_invalid_state_class"
         
         # Validate unit (required for energy calculation)
-        unit = state.attributes.get("unit_of_measurement")
-        if unit and unit.lower() not in ALLOWED_UNITS:
+        if not _is_allowed_unit(state.attributes.get("unit_of_measurement")):
             return "entity_invalid_unit"
         
         # Validate state value
@@ -122,8 +135,8 @@ async def async_validate_energy_entity(
     if state_class not in ALLOWED_STATE_CLASSES:
         return "entity_invalid_state_class"
 
-    unit = state.attributes.get("unit_of_measurement")
-    if unit and unit.lower() not in ALLOWED_UNITS:
+    unit = state.attributes.get("unit_of_measurement") or entry.unit_of_measurement
+    if not _is_allowed_unit(unit):
         return "entity_invalid_unit"
 
     if state.state in {STATE_UNKNOWN, STATE_UNAVAILABLE}:
@@ -187,126 +200,134 @@ async def async_validate_calendarific_api_key(hass, api_key: str) -> Optional[st
         return "api_key_unknown_error"
 
 
+def _clean(source: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return the four settings from a form or a config entry; None is an empty one."""
+    def text(key: str) -> Optional[str]:
+        return (source.get(key) or "").strip() or None
+
+    return {
+        CONF_IMPORT_ENTITY: text(CONF_IMPORT_ENTITY),
+        CONF_EXPORT_ENTITY: text(CONF_EXPORT_ENTITY),
+        CONF_CALENDARIFIC_API_KEY: text(CONF_CALENDARIFIC_API_KEY),
+        CONF_BILLING_START_DAY: configured_day(source.get(CONF_BILLING_START_DAY)),
+    }
+
+
+async def _async_find_errors(
+    hass, new: Dict[str, Any], old: Dict[str, Any]
+) -> Dict[str, str]:
+    """Check the settings that differ from the old ones.
+
+    The others are in use already. A meter that is offline, or was accepted by an
+    earlier version, must not block a change of another field.
+    """
+    errors: Dict[str, str] = {}
+    changed = {key for key in new if new[key] != old.get(key)}
+
+    if CONF_IMPORT_ENTITY in changed:
+        error = await async_validate_energy_entity(hass, new[CONF_IMPORT_ENTITY])
+        if error:
+            errors[CONF_IMPORT_ENTITY] = error
+
+    if CONF_EXPORT_ENTITY in changed and new[CONF_EXPORT_ENTITY]:
+        error = await async_validate_energy_entity(
+            hass, new[CONF_EXPORT_ENTITY], allow_unknown_state=True
+        )
+        if error:
+            errors[CONF_EXPORT_ENTITY] = error
+
+    if CONF_CALENDARIFIC_API_KEY in changed and new[CONF_CALENDARIFIC_API_KEY] and not errors:
+        error = await async_validate_calendarific_api_key(hass, new[CONF_CALENDARIFIC_API_KEY])
+        if error:
+            errors["base"] = error
+
+    return errors
+
+
+def _find_other_user(hass, entry, import_entity: str) -> Optional[str]:
+    """Return an error if another entry uses the storage file of this meter.
+
+    Moving the data there would overwrite the data of that entry.
+    """
+    for other in hass.config_entries.async_entries(DOMAIN):
+        used = {**other.data, **other.options}
+        waiting = used.get(CONF_REPLACED_IMPORT) or {}
+        for entity_id in (used.get(CONF_IMPORT_ENTITY), waiting.get("from")):
+            if (
+                other.entry_id != entry.entry_id
+                and entity_id
+                and storage_key(entity_id) == storage_key(import_entity)
+            ):
+                return "entity_in_use"
+    return None
+
+
+def _form_schema(values: Dict[str, Any]) -> vol.Schema:
+    """Return the form, filled in with these settings.
+
+    A field that can be cleared has a suggested value. With a default, Home
+    Assistant would put the old value back.
+    """
+    selector_meter = selector.EntitySelector(
+        selector.EntitySelectorConfig(
+            domain=["sensor", "utility_meter"],
+            device_class=["energy"],
+        )
+    )
+    selector_api = selector.TextSelector(
+        selector.TextSelectorConfig(
+            type=selector.TextSelectorType.PASSWORD,
+        )
+    )
+    selector_billing_day = selector.NumberSelector(
+        selector.NumberSelectorConfig(
+            min=1,
+            max=31,
+            mode=selector.NumberSelectorMode.BOX,
+        )
+    )
+
+    def optional(key: str) -> vol.Optional:
+        value = values[key]
+        return vol.Optional(key, description={"suggested_value": value} if value else None)
+
+    return vol.Schema(
+        {
+            vol.Required(
+                CONF_IMPORT_ENTITY, default=values[CONF_IMPORT_ENTITY] or vol.UNDEFINED
+            ): selector_meter,
+            optional(CONF_EXPORT_ENTITY): selector_meter,
+            optional(CONF_CALENDARIFIC_API_KEY): selector_api,
+            vol.Optional(
+                CONF_BILLING_START_DAY, default=values[CONF_BILLING_START_DAY]
+            ): selector_billing_day,
+        }
+    )
+
+
 class TNBCalculatorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for TNB Calculator."""
 
     VERSION = 1
 
-    def __init__(self) -> None:
-        """Initialize the config flow."""
-        self._import_entity: Optional[str] = None
-        self._export_entity: Optional[str] = None
-        self._api_key: Optional[str] = None
-
     async def async_step_user(
         self, user_input: Optional[Dict[str, Any]] = None
     ) -> FlowResult:
         """Handle the initial step."""
-        errors = {}
-        defaults: Dict[str, Any] = {}
+        errors: Dict[str, str] = {}
+        values = _clean(user_input or {})
 
         if user_input is not None:
-            # Validate import entity
-            import_entity = user_input.get(CONF_IMPORT_ENTITY)
-            import_error = await async_validate_energy_entity(self.hass, import_entity)
-            if import_error:
-                errors[CONF_IMPORT_ENTITY] = import_error
-
-            # Validate export entity if provided
-            export_entity = user_input.get(CONF_EXPORT_ENTITY)
-            if export_entity:
-                export_error = await async_validate_energy_entity(
-                    self.hass, export_entity, allow_unknown_state=True
-                )
-                if export_error:
-                    errors[CONF_EXPORT_ENTITY] = export_error
-
-            # Validate API key if provided
-            api_key = user_input.get(CONF_CALENDARIFIC_API_KEY)
-            if api_key and not errors:
-                api_error = await async_validate_calendarific_api_key(self.hass, api_key)
-                if api_error:
-                    errors["base"] = api_error
-
+            errors = await _async_find_errors(self.hass, values, {})
             if not errors:
-                cleaned_input = {
-                    key: value
-                    for key, value in user_input.items()
-                    if value not in (None, "", [])
-                }
                 return self.async_create_entry(
                     title="TNB Calculator",
-                    data=cleaned_input,
+                    data={key: value for key, value in values.items() if value is not None},
                 )
-
-            # Prepare defaults for form re-rendering (preserve user selections only when meaningful)
-            for key in (CONF_IMPORT_ENTITY, CONF_EXPORT_ENTITY, CONF_CALENDARIFIC_API_KEY, CONF_BILLING_START_DAY):
-                value = user_input.get(key)
-                if value is None:
-                    continue
-                if isinstance(value, str) and not value.strip():
-                    continue
-                defaults[key] = value
-
-        selector_import = selector.EntitySelector(
-            selector.EntitySelectorConfig(
-                domain=["sensor", "utility_meter"],
-                device_class=["energy"],
-            )
-        )
-        selector_export = selector.EntitySelector(
-            selector.EntitySelectorConfig(
-                domain=["sensor", "utility_meter"],
-                device_class=["energy"],
-            )
-        )
-        selector_api = selector.TextSelector(
-            selector.TextSelectorConfig(
-                type=selector.TextSelectorType.PASSWORD,
-            )
-        )
-        selector_billing_day = selector.NumberSelector(
-            selector.NumberSelectorConfig(
-                min=1,
-                max=31,
-                mode=selector.NumberSelectorMode.BOX,
-            )
-        )
-
-        schema_dict: Dict[Any, Any] = {}
-        if CONF_IMPORT_ENTITY in defaults:
-            schema_dict[
-                vol.Required(CONF_IMPORT_ENTITY, default=defaults[CONF_IMPORT_ENTITY])
-            ] = selector_import
-        else:
-            schema_dict[vol.Required(CONF_IMPORT_ENTITY)] = selector_import
-
-        if CONF_EXPORT_ENTITY in defaults:
-            schema_dict[
-                vol.Optional(CONF_EXPORT_ENTITY, default=defaults[CONF_EXPORT_ENTITY])
-            ] = selector_export
-        else:
-            schema_dict[vol.Optional(CONF_EXPORT_ENTITY)] = selector_export
-
-        if CONF_CALENDARIFIC_API_KEY in defaults:
-            schema_dict[
-                vol.Optional(
-                    CONF_CALENDARIFIC_API_KEY,
-                    default=defaults[CONF_CALENDARIFIC_API_KEY],
-                )
-            ] = selector_api
-        else:
-            schema_dict[vol.Optional(CONF_CALENDARIFIC_API_KEY)] = selector_api
-        
-        # Billing start day (default to 1)
-        billing_day_default = defaults.get(CONF_BILLING_START_DAY, 1)
-        schema_dict[vol.Optional(CONF_BILLING_START_DAY, default=billing_day_default)] = selector_billing_day
-
-        data_schema = vol.Schema(schema_dict)
 
         return self.async_show_form(
             step_id="user",
-            data_schema=data_schema,
+            data_schema=_form_schema(values),
             errors=errors,
         )
 
@@ -322,106 +343,54 @@ class TNBCalculatorOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_init(self, user_input=None):
         """Handle the initial step."""
-        errors = {}
+        entry = self.config_entry
+        errors: Dict[str, str] = {}
+        old = values = _clean({**entry.data, **entry.options})
 
         if user_input is not None:
-            import_entity = user_input.get(CONF_IMPORT_ENTITY)
-            import_error = await async_validate_energy_entity(self.hass, import_entity)
-            if import_error:
-                errors[CONF_IMPORT_ENTITY] = import_error
-
-            export_entity = user_input.get(CONF_EXPORT_ENTITY)
-            if export_entity:
-                export_error = await async_validate_energy_entity(
-                    self.hass, export_entity, allow_unknown_state=True
-                )
-                if export_error:
-                    errors[CONF_EXPORT_ENTITY] = export_error
-
-            api_key = user_input.get(CONF_CALENDARIFIC_API_KEY)
-            if api_key and not errors:
-                api_error = await async_validate_calendarific_api_key(self.hass, api_key)
-                if api_error:
-                    errors["base"] = api_error
-
+            values = _clean(user_input)
+            errors = await _async_find_errors(self.hass, values, old)
+            if values[CONF_IMPORT_ENTITY] != old[CONF_IMPORT_ENTITY] and not errors:
+                error = _find_other_user(self.hass, entry, values[CONF_IMPORT_ENTITY])
+                if error:
+                    errors[CONF_IMPORT_ENTITY] = error
             if not errors:
-                cleaned_input = {
-                    key: value
-                    for key, value in user_input.items()
-                    if value not in (None, "", [])
-                }
-                return self.async_create_entry(title="", data=cleaned_input)
-
-        source_defaults: Dict[str, Any] = {}
-        if user_input is not None:
-            candidate_source = user_input
-        else:
-            candidate_source = {**self.config_entry.data, **self.config_entry.options}
-
-        for key in (CONF_IMPORT_ENTITY, CONF_EXPORT_ENTITY, CONF_CALENDARIFIC_API_KEY, CONF_BILLING_START_DAY):
-            value = candidate_source.get(key)
-            if value is None:
-                continue
-            if isinstance(value, str) and not value.strip():
-                continue
-            source_defaults[key] = value
-
-        selector_import = selector.EntitySelector(
-            selector.EntitySelectorConfig(
-                domain=["sensor", "utility_meter"],
-                device_class=["energy"],
-            )
-        )
-        selector_export = selector.EntitySelector(
-            selector.EntitySelectorConfig(
-                domain=["sensor", "utility_meter"],
-                device_class=["energy"],
-            )
-        )
-        selector_api = selector.TextSelector(
-            selector.TextSelectorConfig(
-                type=selector.TextSelectorType.PASSWORD,
-            )
-        )
-        selector_billing_day = selector.NumberSelector(
-            selector.NumberSelectorConfig(
-                min=1,
-                max=31,
-                mode=selector.NumberSelectorMode.BOX,
-            )
-        )
-
-        schema_dict: Dict[Any, Any] = {}
-        if CONF_IMPORT_ENTITY in source_defaults:
-            schema_dict[
-                vol.Required(CONF_IMPORT_ENTITY, default=source_defaults[CONF_IMPORT_ENTITY])
-            ] = selector_import
-        else:
-            schema_dict[vol.Required(CONF_IMPORT_ENTITY)] = selector_import
-
-        if CONF_EXPORT_ENTITY in source_defaults:
-            schema_dict[
-                vol.Optional(CONF_EXPORT_ENTITY, default=source_defaults[CONF_EXPORT_ENTITY])
-            ] = selector_export
-        else:
-            schema_dict[vol.Optional(CONF_EXPORT_ENTITY)] = selector_export
-
-        if CONF_CALENDARIFIC_API_KEY in source_defaults:
-            schema_dict[
-                vol.Optional(
-                    CONF_CALENDARIFIC_API_KEY,
-                    default=source_defaults[CONF_CALENDARIFIC_API_KEY],
+                return self.async_create_entry(
+                    title="", data=await self._async_new_options(old, values)
                 )
-            ] = selector_api
-        else:
-            schema_dict[vol.Optional(CONF_CALENDARIFIC_API_KEY)] = selector_api
-        
-        # Billing start day (default to 1)
-        billing_day_default = source_defaults.get(CONF_BILLING_START_DAY, 1)
-        schema_dict[vol.Optional(CONF_BILLING_START_DAY, default=billing_day_default)] = selector_billing_day
 
         return self.async_show_form(
             step_id="init",
-            data_schema=vol.Schema(schema_dict),
+            data_schema=_form_schema(values),
             errors=errors,
         )
+
+    async def _async_new_options(
+        self, old: Dict[str, Any], new: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Return the options with the changed settings, and a note of replaced meters.
+
+        A cleared setting is stored as None, which overrides the setup data.
+        """
+        changes = {key: value for key, value in new.items() if value != old[key]}
+        now = dt_util.utcnow().isoformat()
+
+        # The meter whose file has the newest data. After an earlier replacement
+        # that was never loaded, that is still the meter before it.
+        source = old[CONF_IMPORT_ENTITY]
+        waiting = self.config_entry.options.get(CONF_REPLACED_IMPORT)
+        if (
+            CONF_IMPORT_ENTITY in changes
+            and waiting
+            and not await async_has_moved(self.hass, source, waiting["at"])
+        ):
+            source = waiting["from"]
+
+        options = {**self.config_entry.options, **changes}
+        if CONF_IMPORT_ENTITY in changes:
+            options.pop(CONF_REPLACED_IMPORT, None)
+            if source and source != new[CONF_IMPORT_ENTITY]:
+                options[CONF_REPLACED_IMPORT] = {"from": source, "at": now}
+        if CONF_EXPORT_ENTITY in changes:
+            options[CONF_REPLACED_EXPORT] = {"from": old[CONF_EXPORT_ENTITY], "at": now}
+        return options

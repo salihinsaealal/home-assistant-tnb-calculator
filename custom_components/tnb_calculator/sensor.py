@@ -14,7 +14,6 @@ import aiohttp
 import voluptuous as vol
 
 from homeassistant.components.sensor import PLATFORM_SCHEMA, SensorEntity
-from homeassistant.components.number import NumberEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     ATTR_UNIT_OF_MEASUREMENT,
@@ -51,6 +50,8 @@ from .const import (
     CONF_COUNTRY,
     CONF_EXPORT_ENTITY,
     CONF_IMPORT_ENTITY,
+    CONF_REPLACED_EXPORT,
+    CONF_REPLACED_IMPORT,
     CONF_YEAR,
     CONF_BILLING_START_DAY,
     DEFAULT_NAME,
@@ -71,7 +72,7 @@ from .const import (
     AUTO_FETCH_ENABLED_KEY,
     TNB_RATES_URL,
 )
-from .cycle import Cycle, from_450, new_cycle, next_cycle, with_day
+from .cycle import Cycle, configured_day, from_450, new_cycle, next_cycle, with_day
 from .rates import (
     BUILT_IN,
     MAX_THRESHOLD_KWH,
@@ -122,6 +123,7 @@ Shares = Dict[str, Dict[date, Tuple[float, float]]]
 # After a longer time than this the clock is probably wrong, so the cycles
 # in between are skipped instead of closed one by one.
 MAX_CATCH_UP = timedelta(days=366)
+HISTORY_MONTHS = 12
 
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
     {
@@ -149,6 +151,52 @@ def _is_usage(entry: Any) -> bool:
     return isinstance(entry, dict) and all(
         _is_number(entry.get(key, 0.0)) for key in USAGE_KEYS
     )
+
+
+def storage_key(import_entity: str) -> str:
+    """Return the key of the storage file that belongs to an import meter."""
+    storage_id = import_entity.replace(".", "_").replace("sensor_", "")
+    return f"{STORAGE_KEY}_{storage_id}"
+
+
+def _object(data: Any, key: str) -> Dict[str, Any]:
+    """Return an object inside stored data, or an empty one if it is damaged."""
+    value = data.get(key) if isinstance(data, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+async def async_has_moved(hass: HomeAssistant, import_entity: str, at: str) -> bool:
+    """Whether the data of the replaced meter is in this meter's file already."""
+    data = await Store(hass, STORAGE_VERSION, storage_key(import_entity)).async_load()
+    return _object(data, "ext").get("moved_at") == at
+
+
+def _moved_storage(old: Any, own: Any, import_entity: str, at: str) -> Dict[str, Any]:
+    """Return the storage of a new import meter that takes over from the old one.
+
+    Everything comes from the old meter's file, except the meter's baseline. The
+    new meter's own file, if it has one, adds the months that the old one lacks.
+    """
+    data = dict(old or own or {})
+    history = {**_object(own, "historical_months"), **_object(old, "historical_months")}
+    data["historical_months"] = {
+        key: history[key] for key in sorted(history)[-HISTORY_MONTHS:]
+    }
+    data["monthly_data"] = {
+        key: value
+        for key, value in _object(data, "monthly_data").items()
+        if key != "import_last"
+    }
+    ext = _object(data, "ext")
+    data["ext"] = {
+        **ext,
+        # Without a baseline: the next reading becomes it and counts nothing.
+        "meters": {
+            **_object(ext, "meters"), "import": MeterState(import_entity).to_dict()
+        },
+        "moved_at": at,
+    }
+    return data
 
 
 def threshold_issue_id(entry_id: Optional[str]) -> str:
@@ -272,8 +320,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._api_key = config.get(CONF_CALENDARIFIC_API_KEY)
         self._country = config.get(CONF_COUNTRY, "MY")
         self._year = config.get(CONF_YEAR, dt_util.now().year)
-        # The Configure form stores a float.
-        self._billing_start_day = int(config.get(CONF_BILLING_START_DAY, 1))
+        self._billing_start_day = configured_day(config.get(CONF_BILLING_START_DAY))
 
         self._tou_enabled = bool(self._api_key)
         self.sensor_definitions = dict(BASE_SENSOR_TYPES)
@@ -289,14 +336,14 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         # Setup persistent storage with stable identifier
         # Use import entity as stable key so data survives delete/re-add
         if self._import_entity:
-            storage_id = self._import_entity.replace(".", "_").replace("sensor_", "")
+            key = storage_key(self._import_entity)
         else:
             _LOGGER.warning("No import entity configured, using default storage")
-            storage_id = "default"
+            key = f"{STORAGE_KEY}_default"
         
-        self._store = Store(hass, STORAGE_VERSION, f"{STORAGE_KEY}_{storage_id}")
+        self._store = Store(hass, STORAGE_VERSION, key)
         self._entry_id = config.get('entry_id')
-        _LOGGER.debug("Using storage key: %s", f"{STORAGE_KEY}_{storage_id}")
+        _LOGGER.debug("Using storage key: %s", key)
         self._monthly_data_loaded = False
         self._holiday_data_loaded = False
         self._historical_months: Dict[str, Dict[str, float]] = {}
@@ -345,6 +392,45 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         # Why each source of TNB's rates was last not usable, by URL
         self._rate_problems: Dict[str, str] = {}
 
+    async def _load_entry_id_data(self) -> Any:
+        """Return the data that an old version stored under the entry's ID, if any."""
+        if not self._entry_id:
+            return None
+        old_store = Store(self.hass, STORAGE_VERSION, f"{STORAGE_KEY}_{self._entry_id}")
+        old_data = await old_store.async_load()
+        if old_data and "monthly_data" not in old_data and "month" in old_data and "year" in old_data:
+            # Old format - monthly data was stored directly
+            _LOGGER.info("Converting old storage format to new format")
+            return {
+                "monthly_data": old_data,
+                "holiday_cache": {},
+                "last_holiday_fetch": None,
+            }
+        return old_data
+
+    async def _take_over_storage(
+        self, own_data: Any, old_entity: str, at: str
+    ) -> Dict[str, Any]:
+        """Move everything from the replaced import meter's file to this meter's.
+
+        One write of the whole file, so a stop leaves either no change or all of
+        it. The old file is only read.
+        """
+        old_store = Store(self.hass, STORAGE_VERSION, storage_key(old_entity))
+        old_data = await old_store.async_load() or await self._load_entry_id_data()
+        data = _moved_storage(old_data, own_data, self._import_entity, at)
+        await self._store.async_save(data)
+        _LOGGER.info(
+            "The import meter %s was replaced by %s: totals, history and settings are kept",
+            old_entity, self._import_entity,
+        )
+        return data
+
+    async def async_is_saved(self) -> bool:
+        """Whether the file really holds the data; a failed write is only logged."""
+        store = Store(self.hass, STORAGE_VERSION, self._store.key)
+        return await store.async_load() == self._saved_data
+
     async def _load_monthly_data(self, force_reload: bool = False) -> None:
         """Load monthly data from storage."""
         if self._monthly_data_loaded and not force_reload:
@@ -353,30 +439,17 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         stored_data = await self._store.async_load()
         self._saved_data = copy.deepcopy(stored_data)
         
-        # Try migration from old entry_id-based storage if new storage is empty
-        if not stored_data and self._entry_id:
-            _LOGGER.info("Attempting to migrate data from old storage format")
-            old_store = Store(self.hass, STORAGE_VERSION, f"{STORAGE_KEY}_{self._entry_id}")
-            old_data = await old_store.async_load()
-            if old_data:
-                # Check if old data is in old format (monthly_data directly) or new format (wrapped)
-                if "monthly_data" in old_data:
-                    # Already in new format
-                    stored_data = old_data
-                elif "month" in old_data and "year" in old_data:
-                    # Old format - monthly data was stored directly
-                    _LOGGER.info("Converting old storage format to new format")
-                    stored_data = {
-                        "monthly_data": old_data,
-                        "holiday_cache": {},
-                        "last_holiday_fetch": None,
-                    }
-                else:
-                    stored_data = old_data
-                
-                if stored_data:
-                    _LOGGER.info("Successfully migrated data from old storage. Saving to new location.")
-                    await self._store.async_save(stored_data)
+        replaced = self.config.get(CONF_REPLACED_IMPORT)
+        if replaced and _object(stored_data, "ext").get("moved_at") != replaced["at"]:
+            stored_data = await self._take_over_storage(
+                stored_data, replaced["from"], replaced["at"]
+            )
+        elif not stored_data:
+            # Try migration from old entry_id-based storage if new storage is empty
+            stored_data = await self._load_entry_id_data()
+            if stored_data:
+                _LOGGER.info("Successfully migrated data from old storage. Saving to new location.")
+                await self._store.async_save(stored_data)
         
         if stored_data:
             _LOGGER.debug("Loaded monthly data from storage: %s", stored_data)
@@ -498,8 +571,15 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             self._daily_data = {}
             self._daily_data_loaded = True
             # tariff_overrides already initialized in __init__ with defaults
-            
+
+        if self.config.get(CONF_REPLACED_EXPORT):
+            self._forget_meter("export")
         self._monthly_data_loaded = True
+
+    def _forget_meter(self, prefix: str) -> None:
+        """Drop a meter's baseline and pending jump, so its next reading counts nothing."""
+        self._meters.pop(prefix, None)
+        getattr(self, "_monthly_data", {}).pop(f"{prefix}_last", None)
 
     def _load_ext(self, ext: Any) -> None:
         """Load the data that 4.5.0 does not know.
@@ -652,7 +732,6 @@ class TNBDataCoordinator(DataUpdateCoordinator):
     async def async_reset_storage(self) -> None:
         """Clear stored data and reset runtime counters."""
         _LOGGER.info("Resetting TNB Calculator storage and runtime buffers")
-        await self._store.async_remove()
 
         now = dt_util.now()
 
@@ -677,6 +756,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._last_validation_status = "OK"
         self._nem_credit_balance_kwh = 0.0
 
+        # Overwritten, not removed first: without a file, a stop here would bring
+        # back the data of a replaced meter.
         await self._save_monthly_data()
 
     async def _async_update_data(self) -> Dict[str, Any]:
@@ -689,7 +770,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             self._import_entity = self.config.get(CONF_IMPORT_ENTITY, self._import_entity)
             self._export_entity = self.config.get(CONF_EXPORT_ENTITY, self._export_entity)
             self._api_key = self.config.get(CONF_CALENDARIFIC_API_KEY)
-            self._billing_start_day = int(self.config.get(CONF_BILLING_START_DAY, self._billing_start_day))
+            self._billing_start_day = configured_day(self.config.get(CONF_BILLING_START_DAY))
             self._tou_enabled = bool(self._api_key)
 
             # Load stored data (only the first update reads the file)
@@ -1783,10 +1864,15 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             self._count_readings(now)
 
     def _count_readings(self, now: datetime) -> None:
+        entities = self._meter_entities()
+        for prefix in METERS:
+            if prefix not in entities:
+                # What it measures until it is added again is not counted.
+                self._forget_meter(prefix)
         before = dict(self._meters)
         shares: Shares = {}
         units: Dict[str, Optional[str]] = {}
-        for prefix, entity_id in self._meter_entities().items():
+        for prefix, entity_id in entities.items():
             meter = self._meters.get(prefix)
             if meter is not None and meter.entity_id != entity_id:
                 _LOGGER.info("The %s meter is now %s: starting from its next reading", prefix, entity_id)
@@ -2051,7 +2137,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
     def _store_history(self, key: str, entry: Dict[str, Any]) -> None:
         """Store a history entry and keep the last 12."""
         self._historical_months[key] = entry
-        for old_key in sorted(self._historical_months)[:-12]:
+        for old_key in sorted(self._historical_months)[:-HISTORY_MONTHS]:
             del self._historical_months[old_key]
 
     async def async_calibrate_nem_balance(self, balance_kwh: float) -> None:
@@ -3704,14 +3790,14 @@ class TNBSensor(CoordinatorEntity, RestoreEntity, SensorEntity):
             self._attr_state = state.state
 
 
-class TNBBillingStartDayNumber(CoordinatorEntity, NumberEntity):
-    """Number entity to set billing start day."""
-    
-    _attr_native_min_value = 1
-    _attr_native_max_value = 31
-    _attr_native_step = 1
-    _attr_mode = "box"
-    _attr_entity_category = EntityCategory.CONFIG
+class TNBBillingStartDayNumber(CoordinatorEntity, SensorEntity):
+    """Shows the billing start day, which is changed in Configure.
+
+    It was a number entity registered as a sensor, so Home Assistant could never
+    edit it. The ID and the attributes of the number entity stay.
+    """
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_icon = "mdi:calendar-start"
     
     def __init__(
@@ -3720,7 +3806,7 @@ class TNBBillingStartDayNumber(CoordinatorEntity, NumberEntity):
         config_entry: ConfigEntry,
         device_id: str,
     ) -> None:
-        """Initialize the number entity."""
+        """Initialize the sensor."""
         super().__init__(coordinator)
         self._config_entry = config_entry
         self._attr_name = f"{DEFAULT_NAME} Billing Start Day"
@@ -3730,33 +3816,20 @@ class TNBBillingStartDayNumber(CoordinatorEntity, NumberEntity):
         }
     
     @property
-    def native_value(self) -> float:
+    def native_value(self) -> int:
         """Return the current billing start day."""
         data = self.coordinator.data or {}
         return data.get("billing_start_day_active", self.coordinator._billing_start_day)
     
-    async def async_set_native_value(self, value: float) -> None:
-        """Update billing start day."""
-        new_day = int(value)
-        
-        # Update config entry
-        self.hass.config_entries.async_update_entry(
-            self._config_entry,
-            data={**self._config_entry.data, CONF_BILLING_START_DAY: new_day}
-        )
-        
-        # Update coordinator
-        self.coordinator._billing_start_day = new_day
-        self.coordinator.config[CONF_BILLING_START_DAY] = new_day
-
-        # Trigger refresh
-        await self.coordinator.async_refresh()
-
     @property
     def extra_state_attributes(self) -> Dict[str, Any]:
         """Expose pending billing start day information."""
         data = self.coordinator.data or {}
         attrs: Dict[str, Any] = {
+            "min": 1,
+            "max": 31,
+            "step": 1,
+            "mode": "box",
             "billing_start_day_active": data.get("billing_start_day_active", self.coordinator._billing_start_day),
             "billing_start_day_configured": data.get("billing_start_day_configured", self.coordinator._billing_start_day),
         }

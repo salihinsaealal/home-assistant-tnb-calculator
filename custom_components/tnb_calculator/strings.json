@@ -7,7 +7,8 @@
         "data": {
           "import_entity": "Import Energy Entity",
           "export_entity": "Export Energy Entity (Optional)",
-          "calendarific_api_key": "Calendarific API Key (Optional - enables ToU calculations)"
+          "calendarific_api_key": "Calendarific API Key (Optional - enables ToU calculations)",
+          "billing_start_day": "Billing Start Day"
         }
       }
     },
@@ -19,7 +20,7 @@
       "entity_invalid_device_class": "Entity must have device class 'energy'",
       "entity_missing_state_class": "Entity must expose a state class",
       "entity_invalid_state_class": "Entity state class is not supported",
-      "entity_invalid_unit": "Entity must report energy in kWh/Wh",
+      "entity_invalid_unit": "Entity must report energy in kWh, Wh or MWh",
       "entity_state_unavailable": "Entity state is currently unavailable",
       "entity_state_non_numeric": "Entity state must be a numeric value",
       "api_key_required_for_tou": "API key is required when ToU is enabled",
@@ -29,7 +30,8 @@
       "api_key_server_error": "Calendarific API is temporarily unavailable",
       "api_key_timeout": "Timed out while contacting Calendarific API",
       "api_key_cannot_connect": "Cannot connect to Calendarific API",
-      "api_key_unknown_error": "Unexpected error occurred while validating API key"
+      "api_key_unknown_error": "Unexpected error occurred while validating API key",
+      "entity_in_use": "Another TNB Calculator entry already uses this meter"
     },
     "abort": {
       "already_configured": "Device is already configured"
@@ -43,9 +45,35 @@
         "data": {
           "import_entity": "Import Energy Entity",
           "export_entity": "Export Energy Entity (Optional)",
-          "calendarific_api_key": "Calendarific API Key (Optional - enables ToU calculations)"
+          "calendarific_api_key": "Calendarific API Key (Optional - enables ToU calculations)",
+          "billing_start_day": "Billing Start Day"
+        },
+        "data_description": {
+          "import_entity": "Replaced your meter? Choose the new one here. Totals, history and settings are kept, and counting goes on from its present reading.",
+          "billing_start_day": "A change does not reset anything today. The present billing cycle ends the day before the new day next comes."
         }
       }
+    },
+    "error": {
+      "import_entity_required": "Import entity is required",
+      "entity_not_found": "Selected entity no longer exists",
+      "entity_invalid_domain": "Entity must be a sensor or utility meter",
+      "entity_state_missing": "Could not read the current state of the entity",
+      "entity_invalid_device_class": "Entity must have device class 'energy'",
+      "entity_missing_state_class": "Entity must expose a state class",
+      "entity_invalid_state_class": "Entity state class is not supported",
+      "entity_invalid_unit": "Entity must report energy in kWh, Wh or MWh",
+      "entity_state_unavailable": "Entity state is currently unavailable",
+      "entity_state_non_numeric": "Entity state must be a numeric value",
+      "api_key_required_for_tou": "API key is required when ToU is enabled",
+      "invalid_api_key": "Calendarific API key is invalid",
+      "api_key_rate_limited": "Calendarific API usage limit reached, try again later",
+      "api_key_http_error": "Calendarific API returned an unexpected response",
+      "api_key_server_error": "Calendarific API is temporarily unavailable",
+      "api_key_timeout": "Timed out while contacting Calendarific API",
+      "api_key_cannot_connect": "Cannot connect to Calendarific API",
+      "api_key_unknown_error": "Unexpected error occurred while validating API key",
+      "entity_in_use": "Another TNB Calculator entry already uses this meter"
     }
   },
   "title": "TNB Calculator",
@@ -73,6 +101,31 @@
       },
       "net_energy": {
         "name": "Net Energy"
+      }
+    }
+  },
+  "issues": {
+    "threshold_unconfirmed": {
+      "title": "AFA threshold for 2027 is not confirmed.",
+      "description": "TNB's 800 kWh limit ends on 31 December 2026. A new limit has been decided but not announced, so 600 kWh is used for now. When TNB announces it, update *AFA Threshold* if it has not changed by itself."
+    },
+    "pending_jump": {
+      "title": "{meter} jumped by {kwh} kWh",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "{meter} jumped by {kwh} kWh",
+            "description": "At {time} it went from {before} to {after} kWh, more than a home normally uses in that time. Recording continues as normal. Was this energy really used?\n\n*Count it* – add it to your usage. *Ignore it* – leave out this jump only.",
+            "menu_options": {
+              "count": "Count it",
+              "ignore": "Ignore it"
+            }
+          }
+        },
+        "abort": {
+          "resolved": "There is nothing left to answer. The jump was already dealt with, or the meter went back to its old reading.",
+          "not_loaded": "TNB Calculator is not running. Try again once it has started."
+        }
       }
     }
   }

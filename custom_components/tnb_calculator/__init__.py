@@ -1,6 +1,7 @@
 """TNB Calculator integration for Home Assistant."""
 import asyncio
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -11,7 +12,13 @@ from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv, issue_registry as ir
 import voluptuous as vol
 
-from .const import DOMAIN, WEBHOOK_ID
+from .const import (
+    CONF_IMPORT_ENTITY,
+    CONF_REPLACED_EXPORT,
+    CONF_REPLACED_IMPORT,
+    DOMAIN,
+    WEBHOOK_ID,
+)
 from .sensor import TNBDataCoordinator, threshold_issue_id
 
 _LOGGER = logging.getLogger(__name__)
@@ -110,21 +117,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _LOGGER.info("Setting up TNB Calculator integration")
 
     try:
+        # Merge data and options. Options win; None in the options means cleared.
+        options = entry.options
+        config = {**entry.data, **options}
+        config["entry_id"] = entry.entry_id
+
         # Validate required entities exist before forwarding to platforms
-        import_entity = entry.data.get("import_entity")
+        import_entity = config.get(CONF_IMPORT_ENTITY)
         if import_entity:
             state = hass.states.get(import_entity)
             if state is None:
                 _LOGGER.warning("Import entity %s not found, will retry setup", import_entity)
                 raise ConfigEntryNotReady(f"Import entity {import_entity} not available yet")
 
-        # Merge data and options (options override data)
-        config = {**entry.data, **entry.options}
-        config["entry_id"] = entry.entry_id
-
         # Initialize coordinator and perform first refresh before forwarding platforms
         coordinator = TNBDataCoordinator(hass, config)
         await coordinator.async_config_entry_first_refresh()
+
+        saved = await coordinator.async_is_saved()
+        # Nothing below waits. Before this, nothing listened for changes.
+        changed = entry.options != options
+        if saved:
+            _finish_replacements(hass, entry, options)
+        entry.async_on_unload(entry.add_update_listener(async_reload_entry))
+        if changed:
+            hass.config_entries.async_schedule_reload(entry.entry_id)
 
         hass.data.setdefault(DOMAIN, {})
         hass.data[DOMAIN][entry.entry_id] = {
@@ -134,9 +151,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         # Set up platforms
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-        
-        # Register update listener for options changes
-        entry.async_on_unload(entry.add_update_listener(async_reload_entry))
         
         # Register services
         async def handle_compare_bill(call: ServiceCall) -> None:
@@ -490,6 +504,26 @@ Monthly Export: {coordinator.data.get('export_energy', 0):.2f} kWh
     except Exception as ex:
         _LOGGER.error("Error setting up TNB Calculator: %s", ex, exc_info=True)
         raise ConfigEntryNotReady(f"Failed to set up TNB Calculator: {ex}") from ex
+
+
+def _finish_replacements(
+    hass: HomeAssistant, entry: ConfigEntry, used: Mapping[str, Any]
+) -> None:
+    """Remove the options that note a replaced meter, now that the file has the result.
+
+    Otherwise a downgrade to 4.5.0, which drops "moved_at" from the file, and a
+    later upgrade would move the old meter's data over newer data. `used` are the
+    options of this setup: a replacement noted since then stays.
+    """
+    notes = (CONF_REPLACED_IMPORT, CONF_REPLACED_EXPORT)
+    hass.config_entries.async_update_entry(
+        entry,
+        options={
+            key: value
+            for key, value in entry.options.items()
+            if key not in notes or value != used.get(key)
+        },
+    )
 
 
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:

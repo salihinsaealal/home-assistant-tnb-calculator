@@ -11,6 +11,10 @@ DEFAULT_UPDATE_INTERVAL = 300  # 5 minutes
 CONF_IMPORT_ENTITY = "import_entity"
 CONF_EXPORT_ENTITY = "export_entity"
 CONF_CALENDARIFIC_API_KEY = "calendarific_api_key"
+# Options that Configure leaves for the next setup, which removes them once the
+# storage file has the result: {"from": entity ID or None, "at": ISO time}
+CONF_REPLACED_IMPORT = "replaced_import"
+CONF_REPLACED_EXPORT = "replaced_export"
 CONF_COUNTRY = "country"
 CONF_YEAR = "year"
 CONF_BILLING_START_DAY = "billing_start_day"
