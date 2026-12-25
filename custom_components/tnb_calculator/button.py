@@ -72,8 +72,7 @@ class TNBAcceptSpikeButton(CoordinatorEntity, ButtonEntity):
         }
 
     async def async_press(self) -> None:
-        """Handle button press — accept blocked spike reading and reload integration."""
+        """Handle button press — accept blocked spike reading and show the result."""
         _LOGGER.info("Accept Spike Reading button pressed.")
         await self.coordinator.accept_spike_reading()
-        # Reload integration so sensor coordinator picks up storage change immediately
-        await self.hass.config_entries.async_reload(self._config_entry.entry_id)
+        await self.coordinator.async_refresh()

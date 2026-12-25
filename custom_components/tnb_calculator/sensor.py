@@ -1,8 +1,10 @@
 """Sensor platform for TNB Calculator integration."""
 import asyncio
 import calendar
+import copy
 import logging
 import math
+from collections.abc import Callable
 from datetime import datetime, time, timedelta
 from typing import Any, Dict, Optional, Tuple, Union
 
@@ -12,6 +14,7 @@ from homeassistant.components.sensor import PLATFORM_SCHEMA, SensorEntity
 from homeassistant.components.number import NumberEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
+    ATTR_UNIT_OF_MEASUREMENT,
     CONF_NAME,
     UnitOfEnergy,
 )
@@ -61,6 +64,9 @@ from .const import (
     AFA_AUTO_FETCH_API_URL,
     AUTO_FETCH_ENABLED_KEY,
 )
+from .cycle import Cycle, from_450, new_cycle, next_cycle, with_day
+from .rates import BUILT_IN, Published, UserThreshold
+from .readings import MeterState, migrate
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -90,11 +96,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the TNB Calculator sensors."""
-    config = {**config_entry.data, **config_entry.options}
-    config["entry_id"] = config_entry.entry_id
-
-    coordinator = TNBDataCoordinator(hass, config)
-    await coordinator.async_config_entry_first_refresh()
+    coordinator: TNBDataCoordinator = hass.data[DOMAIN][config_entry.entry_id]["coordinator"]
 
     # Create device registry entry
     device_registry = dr.async_get(hass)
@@ -162,7 +164,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._api_key = config.get(CONF_CALENDARIFIC_API_KEY)
         self._country = config.get(CONF_COUNTRY, "MY")
         self._year = config.get(CONF_YEAR, dt_util.now().year)
-        self._billing_start_day = config.get(CONF_BILLING_START_DAY, 1)
+        # The Configure form stores a float.
+        self._billing_start_day = int(config.get(CONF_BILLING_START_DAY, 1))
 
         self._tou_enabled = bool(self._api_key)
         self.sensor_definitions = dict(BASE_SENSOR_TYPES)
@@ -210,12 +213,25 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._auto_fetch_enabled: bool = False
         self._auto_fetch_last_error: Optional[str] = None
 
+        # Data that 4.5.0 does not know, stored under "ext"
+        self._cycle: Cycle = new_cycle(dt_util.now().date(), self._billing_start_day)
+        # A meter is missing until _migrate_meters() has seen its unit.
+        self._meters: Dict[str, MeterState] = {}
+        self._closed: Optional[Dict[str, Any]] = None
+        self._published: Published = BUILT_IN
+        self._published_at: Optional[str] = None
+        self._user_threshold: Optional[UserThreshold] = None
+        self._moved_at: Optional[str] = None
+
+        self._saved_data: Optional[Dict[str, Any]] = None  # what the file holds
+
     async def _load_monthly_data(self, force_reload: bool = False) -> None:
         """Load monthly data from storage."""
         if self._monthly_data_loaded and not force_reload:
             return
             
         stored_data = await self._store.async_load()
+        self._saved_data = copy.deepcopy(stored_data)
         
         # Try migration from old entry_id-based storage if new storage is empty
         if not stored_data and self._entry_id:
@@ -291,15 +307,10 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             # Load holiday cache from storage
             if not self._holiday_data_loaded:
                 raw_cache = stored_data.get("holiday_cache", {})
-                # Prune stale years on load — only keep current year entries
-                current_year_prefix = f"{dt_util.now().year}-"
-                self._holiday_cache = {
-                    k: v for k, v in raw_cache.items()
-                    if k.startswith(current_year_prefix)
-                }
+                self._holiday_cache = self._recent_holidays(raw_cache, dt_util.now().year)
                 pruned = len(raw_cache) - len(self._holiday_cache)
                 if pruned > 0:
-                    _LOGGER.info("Pruned %d stale holiday entries from previous years", pruned)
+                    _LOGGER.info("Pruned %d stale holiday entries from earlier years", pruned)
                 self._last_holiday_fetch = stored_data.get("last_holiday_fetch")
                 self._holiday_data_loaded = True
                 _LOGGER.debug("Loaded %d holidays from storage, last fetch: %s", 
@@ -349,6 +360,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             self._auto_fetch_enabled = stored_data.get(AUTO_FETCH_ENABLED_KEY, False)
             if self._auto_fetch_enabled:
                 _LOGGER.info("Auto-fetch tariffs is enabled - will fetch from API on startup")
+
+            self._load_ext(stored_data.get("ext"))
         else:
             self._holiday_cache = {}
             self._last_holiday_fetch = None
@@ -359,23 +372,107 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             
         self._monthly_data_loaded = True
 
-    async def _save_monthly_data(self) -> None:
-        """Save monthly data to storage."""
-        if hasattr(self, "_monthly_data"):
-            storage_data = {
-                "monthly_data": self._monthly_data,
-                "holiday_cache": getattr(self, "_holiday_cache", {}),
-                "last_holiday_fetch": getattr(self, "_last_holiday_fetch", None),
-                "historical_months": getattr(self, "_historical_months", {}),
-                "daily_data": getattr(self, "_daily_data", {}),
-                "tariff_overrides": getattr(self, "_tariff_overrides", {}),
-                AUTO_FETCH_ENABLED_KEY: getattr(self, "_auto_fetch_enabled", False),
-                "nem_credit_balance_kwh": getattr(self, "_nem_credit_balance_kwh", 0.0),
-            }
-            await self._store.async_save(storage_data)
-            _LOGGER.debug("Saved data to storage: monthly + daily + %d holidays + %d historical months", 
-                         len(getattr(self, "_holiday_cache", {})),
-                         len(getattr(self, "_historical_months", {})))
+    def _load_ext(self, ext: Any) -> None:
+        """Load the data that 4.5.0 does not know.
+
+        4.5.0 drops "ext" when it saves, so a missing one means that the 4.5.0
+        fields are newer and are migrated again. A damaged part is treated the
+        same way, or gets its default; it never stops the setup.
+        """
+        if not isinstance(ext, dict):
+            ext = {}
+
+        def read(name: str, data: Any, parse: Callable[[Any], Any], default: Any) -> Any:
+            if data is None:
+                return default
+            try:
+                return parse(data)
+            except Exception as ex:  # damaged data must not stop the setup
+                _LOGGER.warning("Ignoring damaged stored data (%s): %s", name, ex)
+                return default
+
+        def mapping(data: Any) -> Dict[str, Any]:
+            if not isinstance(data, dict):
+                raise ValueError(f"expected an object, got {type(data).__name__}")
+            return data
+
+        def timestamp(data: Any) -> str:
+            datetime.fromisoformat(data)
+            return data
+
+        cycle = read("cycle", ext.get("cycle"), Cycle.from_dict, None)
+        if cycle is None:
+            cycle = read(
+                "billing period",
+                getattr(self, "_monthly_data", None),
+                from_450,
+                new_cycle(dt_util.now().date(), self._billing_start_day),
+            )
+        self._cycle = cycle
+
+        meters = read("meters", ext.get("meters"), mapping, {})
+        self._meters = {}
+        for prefix in ("import", "export"):
+            meter = read(f"{prefix} meter", meters.get(prefix), MeterState.from_dict, None)
+            if meter is not None:
+                self._meters[prefix] = meter
+
+        self._closed = read("closed cycle", ext.get("closed"), mapping, None)
+        self._published = read(
+            "published rates", ext.get("published"), Published.from_dict, BUILT_IN
+        )
+        self._published_at = read("published_at", ext.get("published_at"), timestamp, None)
+        self._user_threshold = read(
+            "threshold", ext.get("user_threshold"), UserThreshold.from_dict, None
+        )
+        self._moved_at = read("moved_at", ext.get("moved_at"), timestamp, None)
+
+    def _storage_data(self) -> Dict[str, Any]:
+        """Return a copy of everything that is stored.
+
+        4.5.0 must still be able to read the file: its keys keep their meaning,
+        and all newer data goes under "ext".
+        """
+        return copy.deepcopy({
+            "monthly_data": self._monthly_data,
+            "holiday_cache": getattr(self, "_holiday_cache", {}),
+            "last_holiday_fetch": getattr(self, "_last_holiday_fetch", None),
+            "historical_months": self._historical_months,
+            "daily_data": self._daily_data,
+            "tariff_overrides": self._tariff_overrides,
+            AUTO_FETCH_ENABLED_KEY: self._auto_fetch_enabled,
+            "nem_credit_balance_kwh": self._nem_credit_balance_kwh,
+            "ext": {
+                "cycle": self._cycle.to_dict(),
+                "meters": {
+                    prefix: meter.to_dict() for prefix, meter in self._meters.items()
+                },
+                "closed": self._closed,
+                # Not stored until TNB's rates were fetched, or a stored copy
+                # would hide the newer built-in rates of a later release.
+                "published": (
+                    None if self._published == BUILT_IN else self._published.to_dict()
+                ),
+                "published_at": self._published_at,
+                "user_threshold": (
+                    self._user_threshold.to_dict() if self._user_threshold else None
+                ),
+                "moved_at": self._moved_at,
+            },
+        })
+
+    async def _save_monthly_data(self, only_changes: bool = False) -> None:
+        """Save all data to storage; with only_changes, not if the file has it already."""
+        if not hasattr(self, "_monthly_data"):
+            return
+        storage_data = self._storage_data()
+        if only_changes and storage_data == self._saved_data:
+            return
+        await self._store.async_save(storage_data)
+        self._saved_data = storage_data
+        _LOGGER.debug("Saved data to storage: monthly + daily + %d holidays + %d historical months",
+                     len(storage_data["holiday_cache"]),
+                     len(storage_data["historical_months"]))
 
     async def async_reset_storage(self) -> None:
         """Clear stored data and reset runtime counters."""
@@ -389,6 +486,13 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._holiday_data_loaded = True
         self._last_holiday_fetch = None
         self._historical_months = {}
+        self._cycle = new_cycle(now.date(), self._billing_start_day)
+        self._closed = None
+        # Without a baseline: the next reading becomes it and counts nothing.
+        self._meters = {
+            prefix: MeterState(entity_id)
+            for prefix, entity_id in self._meter_entities().items()
+        }
         self._monthly_data = self._create_month_bucket(now)
         self._monthly_data_loaded = True
         self._daily_data = self._create_day_bucket(now)
@@ -399,7 +503,6 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._nem_credit_balance_kwh = 0.0
 
         await self._save_monthly_data()
-        self.async_set_updated_data({})
 
     async def _async_update_data(self) -> Dict[str, Any]:
         """Fetch data from Home Assistant entities and calculate TNB costs."""
@@ -411,11 +514,13 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             self._import_entity = self.config.get(CONF_IMPORT_ENTITY, self._import_entity)
             self._export_entity = self.config.get(CONF_EXPORT_ENTITY, self._export_entity)
             self._api_key = self.config.get(CONF_CALENDARIFIC_API_KEY)
-            self._billing_start_day = self.config.get(CONF_BILLING_START_DAY, self._billing_start_day)
+            self._billing_start_day = int(self.config.get(CONF_BILLING_START_DAY, self._billing_start_day))
             self._tou_enabled = bool(self._api_key)
 
-            # Load stored data (force reload to pick up calibration changes)
-            await self._load_monthly_data(force_reload=True)
+            # Load stored data (only the first update reads the file)
+            await self._load_monthly_data()
+            if self._billing_start_day != self._cycle.configured_day:
+                self._cycle = with_day(self._cycle, self._billing_start_day, now.date())
 
             # If AFA source is API (simple endpoint) and full auto-fetch is disabled,
             # refresh AFA-only rate from /afa/simple at most once per week.
@@ -491,17 +596,26 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                             "Weekly auto-fetch refresh failed - keeping existing tariffs"
                         )
 
+            is_holiday = False
+            if self._tou_enabled:
+                # Fetch holidays daily
+                await self._fetch_holidays_if_needed(now)
+                now = dt_util.now()  # the fetches above can take a while
+                is_holiday = await self._is_holiday(now)
+
+            # Nothing below waits until the data is saved, so a service call
+            # cannot save a new baseline without the energy that belongs to it.
+            self._migrate_meters()
+
             import_total = self._get_entity_state(self._import_entity, "Import entity", is_optional=False)
             export_total = self._get_entity_state(self._export_entity, "Export entity", is_optional=True)
 
             if not hasattr(self, "_monthly_data") or self._month_changed(now):
                 self._monthly_data = self._create_month_bucket(now)
-                await self._save_monthly_data()
 
             # Check and reset daily data if day changed
             if not hasattr(self, "_daily_data") or self._day_changed(now):
                 self._daily_data = self._create_day_bucket(now)
-                await self._save_monthly_data()
 
             # Skip sensors without a reading: _get_entity_state() returns 0.0 for
             # them, which would look like a meter reset.
@@ -517,12 +631,6 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 else 0.0
             )
 
-            is_holiday = False
-            if self._tou_enabled:
-                # Fetch holidays daily
-                await self._fetch_holidays_if_needed(now)
-                is_holiday = await self._is_holiday(now)
-
             # Get last update timestamp for boundary-aware daily split
             last_update_ts_str = self._daily_data.get("last_update_ts")
             if last_update_ts_str:
@@ -533,8 +641,6 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             else:
                 last_update_ts = now
 
-            # Baselines and rejection counters must be saved even when no energy is
-            # added, because the next refresh reloads them from storage.
             data_changed = self._monthly_data != previous_monthly_data
             if import_delta > 0:
                 # Update monthly totals (unchanged logic)
@@ -565,12 +671,12 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 self._daily_data["export_total"] = self._daily_data.get("export_total", 0.0) + export_delta
                 data_changed = True
 
-            # Update last_update_ts for next interval's boundary calculation
-            self._daily_data["last_update_ts"] = now.isoformat()
-
-            # Save data after changes
+            # Start of the next interval for the split. It stays put while no meter
+            # reports, so energy used meanwhile is spread over that whole time.
             if data_changed:
-                await self._save_monthly_data()
+                self._daily_data["last_update_ts"] = now.isoformat()
+
+            await self._save_monthly_data(only_changes=True)
 
             self._state["timestamp"] = now
 
@@ -602,7 +708,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                     # Weekday but outside peak hours (before 2PM or after 10PM)
                     period_status = "Off-Peak"
 
-            current_billing_day = self._monthly_data.get("billing_start_day", self._billing_start_day)
+            current_billing_day = self._cycle.active_day
             pending_billing_day = self._billing_start_day if self._billing_start_day != current_billing_day else None
 
             result: Dict[str, Any] = {
@@ -725,7 +831,9 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             
             # Diagnostic sensors
             result["storage_health"] = self._check_storage_health()
-            result["cached_holidays_count"] = len(self._holiday_cache)
+            result["cached_holidays_count"] = sum(
+                date_str.startswith(f"{now.year}-") for date_str in self._holiday_cache
+            )
             holidays_by_year: Dict[str, list[str]] = {}
             for date_str in sorted(self._holiday_cache.keys()):
                 year = date_str[:4]
@@ -1552,48 +1660,43 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         value = self._tariff_overrides.get(key)
         return value if value is not None else default
 
-    def _get_billing_period(self, dt: datetime) -> tuple[int, int]:
-        """Calculate billing month/year based on start day.
-        
-        Returns (billing_month, billing_year) tuple.
-        Example: Oct 10 with billing day 15 → (9, 2024) (still in Sept 15 - Oct 14 period)
+    def _meter_entities(self) -> Dict[str, str]:
+        """Return the configured source sensors by meter."""
+        entities = {"import": self._import_entity, "export": self._export_entity}
+        return {prefix: entity_id for prefix, entity_id in entities.items() if entity_id}
+
+    def _migrate_meters(self) -> None:
+        """Build the state of each meter that has none from the 4.5.0 fields.
+
+        That needs the meter's unit, so one that is still unavailable is tried
+        again at the next update.
+
+        _compute_delta() still does the counting, so a state stays as migrated
+        and falls behind the "*_last" fields.
         """
-        billing_start_day = self._billing_start_day
-        
-        if dt.day >= billing_start_day:
-            # Current calendar month is the billing month
-            return dt.month, dt.year
-        else:
-            # Still in previous billing period
-            if dt.month == 1:
-                return 12, dt.year - 1
-            else:
-                return dt.month - 1, dt.year
-    
-    def _normalize_billing_day(self, year: int, month: int, day: int) -> int:
-        """Normalize billing day to valid day in given month.
-        
-        Example: day 31 in February → returns 28 or 29
-        """
-        last_day = calendar.monthrange(year, month)[1]
-        return min(day, last_day)
-    
+        for prefix, entity_id in self._meter_entities().items():
+            if prefix in self._meters or not self._has_reading(entity_id):
+                continue
+            unit = self.hass.states.get(entity_id).attributes.get(ATTR_UNIT_OF_MEASUREMENT)
+            if unit is None:
+                continue
+            month = getattr(self, "_monthly_data", {})
+            self._meters[prefix] = migrate(month, prefix, entity_id, unit)
+
     def _month_changed(self, now: datetime) -> bool:
-        """Check if we've moved to a new billing period and save historical data if needed."""
+        """Move on to the billing cycle of today and archive the finished one, if needed."""
+        today = now.date()
         if not hasattr(self, "_monthly_data"):
+            self._cycle = new_cycle(today, self._billing_start_day)
             return True
-        
-        # Get current and stored billing periods
-        current_billing_month, current_billing_year = self._get_billing_period(now)
-        stored_billing_month = self._monthly_data.get("billing_month", self._monthly_data.get("month"))
-        stored_billing_year = self._monthly_data.get("billing_year", self._monthly_data.get("year"))
-        
-        month_changed = (
-            current_billing_month != stored_billing_month
-            or current_billing_year != stored_billing_year
+
+        # A day before the start can be a changed time zone. Anything earlier
+        # means the clock was wrong when the cycle started.
+        month_changed = not (
+            self._cycle.start - timedelta(days=1) <= today <= self._cycle.end
         )
         
-        if month_changed and hasattr(self, "_monthly_data"):
+        if month_changed:
             # Calculate current month's NEM excess before archiving
             monthly_import = self._monthly_data.get("import_total", 0)
             monthly_export = self._monthly_data.get("export_total", 0)
@@ -1624,6 +1727,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 "export_kwh": monthly_export,
                 "nem_excess_kwh": current_month_nem_excess,
                 "actual_cost": self._monthly_data.get("actual_cost"),
+                "billing_start_day": self._cycle.active_day,
             }
             
             # Keep only last 12 months
@@ -1636,17 +1740,20 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                         month_key,
                         self._historical_months[month_key]["total_kwh"],
                         self._historical_months[month_key]["total_cost"])
+
+            if today < self._cycle.start:
+                self._cycle = new_cycle(today, self._billing_start_day)
+            while today > self._cycle.end:
+                self._cycle = next_cycle(self._cycle)
         
         return month_changed
 
     def _create_month_bucket(self, now: datetime) -> Dict[str, Any]:
-        """Create new monthly data bucket.
+        """Create new monthly data bucket for the current billing cycle.
         
         Preserves last known sensor baselines when sensors are temporarily unavailable
         (e.g., during integration reload, router reconnect, etc.) to prevent baseline corruption.
         """
-        billing_month, billing_year = self._get_billing_period(now)
-        
         # Get current sensor readings
         import_reading = self._get_entity_state(self._import_entity, "Import entity", is_optional=False)
         export_reading = self._get_entity_state(self._export_entity, "Export entity", is_optional=True)
@@ -1678,9 +1785,9 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         return {
             "month": now.month,  # Keep calendar month for reference
             "year": now.year,
-            "billing_month": billing_month,  # Actual billing period
-            "billing_year": billing_year,
-            "billing_start_day": self._billing_start_day,
+            "billing_month": self._cycle.start.month,  # Actual billing period
+            "billing_year": self._cycle.start.year,
+            "billing_start_day": self._cycle.active_day,
             "import_total": 0.0,
             "export_total": 0.0,
             "import_peak": 0.0,
@@ -1881,8 +1988,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
 
         if changed:
             await self._save_monthly_data()
-            # Note: caller (button.py async_press) handles integration reload,
-            # so sensor coordinator picks up changes immediately.
+            # Note: caller (button.py async_press) refreshes the coordinator.
         else:
             _LOGGER.info("accept_spike_reading: no blocked readings found, nothing to accept.")
 
@@ -2217,6 +2323,15 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         except Exception:
             return "Error"
 
+    @staticmethod
+    def _recent_holidays(cache: Dict[str, bool], year: int) -> Dict[str, bool]:
+        """Return the holidays of this year and the previous one.
+
+        The previous year is needed to split usage from a gap over New Year.
+        """
+        years = (f"{year - 1}-", f"{year}-")
+        return {day: value for day, value in cache.items() if day.startswith(years)}
+
     async def _fetch_holidays_if_needed(self, timestamp: datetime) -> None:
         """Fetch holidays from API daily and cache them."""
         if not self._api_key:
@@ -2224,8 +2339,10 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         
         now = dt_util.now()
         
-        # Check if we need to fetch (once per day)
-        if self._last_holiday_fetch:
+        # Check if we need to fetch (once per day, and at once in a new year)
+        year_prefix = f"{timestamp.year}-"
+        year_cached = any(day.startswith(year_prefix) for day in self._holiday_cache)
+        if self._last_holiday_fetch and year_cached:
             last_fetch = dt_util.parse_datetime(self._last_holiday_fetch)
             if last_fetch and (now - last_fetch).total_seconds() < 86400:  # 24 hours
                 return
@@ -2247,11 +2364,14 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                     data = await response.json()
                     holidays = data.get("response", {}).get("holidays", [])
                     
-                    # Clear ALL cached holidays and rebuild for current year only
-                    # Previous fix only removed current year entries, leaving stale years
-                    # which inflated cached_holidays_count indefinitely
-                    year_prefix = f"{timestamp.year}-"
-                    self._holiday_cache = {}
+                    # Rebuild the current year and keep only the previous one besides
+                    self._holiday_cache = {
+                        day: value
+                        for day, value in self._recent_holidays(
+                            self._holiday_cache, timestamp.year
+                        ).items()
+                        if not day.startswith(year_prefix)
+                    }
                     
                     # Cache all holidays for the year
                     for holiday in holidays:
@@ -3368,7 +3488,8 @@ class TNBSensor(CoordinatorEntity, RestoreEntity, SensorEntity):
         
         # Add monthly billing history as attributes on monthly_bill sensor
         if self._sensor_type == "monthly_bill":
-            attrs["monthly_history"] = getattr(self.coordinator, "_historical_months", {})
+            # A copy: Home Assistant sees no change when the old state holds the same dict.
+            attrs["monthly_history"] = copy.deepcopy(self.coordinator._historical_months)
             attrs["nem_credit_balance_kwh"] = getattr(self.coordinator, "_nem_credit_balance_kwh", 0.0)
             attrs["current_month"] = self.coordinator.data.get("current_month")
             attrs["billing_start_day"] = self.coordinator.data.get("billing_start_day_active")
