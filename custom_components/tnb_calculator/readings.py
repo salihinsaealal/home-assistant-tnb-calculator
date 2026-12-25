@@ -64,6 +64,8 @@ class Low:
     value: float  # lowest reading so far
     at: datetime  # time of the first low reading
     checks: int
+    # The latest low reading, if it could be the meter back from a pending jump.
+    maybe_back: float | None = None
 
 
 @dataclass(frozen=True)
@@ -254,18 +256,26 @@ def _fall(
 ) -> tuple[MeterState, list[Span]]:
     """Handle a reading below the baseline."""
     pending = state.pending
-    if pending and _is_old_level(state, reading, now):
-        # A small dip beside a jump can also land here; a return undoes most
-        # of the jump.
-        jump = pending.to_value - pending.from_value
-        if state.last - reading >= jump / 2:
-            return _return_from_jump(state, reading, now)
-
     low = state.low
+    maybe_back = None
+    # A small dip beside a jump can also land on the old level; a return undoes
+    # most of the jump.
+    if pending and (
+        state.last - reading >= (pending.to_value - pending.from_value) / 2
+    ):
+        if _is_old_level(state, reading, now):
+            return _return_from_jump(state, reading, now)
+        # Usage hidden by an outage before the jump widens the range so much
+        # that a stray reading could land in it, so ask for two in a row.
+        if _is_old_level(state, reading, now, pending.gap_hours):
+            if low and low.maybe_back is not None and reading >= low.maybe_back:
+                return _return_from_jump(state, reading, now)
+            maybe_back = reading
+
     if low is None:
-        low = Low(reading, now, 1)
+        low = Low(reading, now, 1, maybe_back)
     else:
-        low = replace(low, value=min(low.value, reading), checks=low.checks + 1)
+        low = Low(min(low.value, reading), low.at, low.checks + 1, maybe_back)
     if low.checks < CHECKS_TO_CONFIRM:
         return replace(state, low=low), []
 
@@ -303,13 +313,19 @@ def _set_aside(state: MeterState, reading: float, now: datetime) -> MeterState:
 # --- Undoing a jump or a reset ----------------------------------------------
 
 
-def _is_old_level(state: MeterState, reading: float, now: datetime) -> bool:
-    """Whether a reading is where the meter would be had it never jumped."""
+def _is_old_level(
+    state: MeterState, reading: float, now: datetime, gap_hours: float = 0.0
+) -> bool:
+    """Whether a reading is where the meter would be had it never jumped.
+
+    `gap_hours` allows for usage hidden while the meter stood still before the
+    jump.
+    """
     pending = state.pending
     above = reading - pending.from_value
-    # Usage since the jump is already in `counted`. Only the times the meter
-    # stood still, before the jump and since it last moved, can hide more.
-    limit = pending.counted + _allowance(state.moved_at, now, pending.gap_hours)
+    # Usage since the jump is already in `counted`. Only the time since the meter
+    # last moved, and that gap, can hide more.
+    limit = pending.counted + _allowance(state.moved_at, now, gap_hours)
     return -NOISE_KWH <= above <= limit + NOISE_KWH
 
 
@@ -449,7 +465,12 @@ def _checks(value: Any) -> int:
 
 
 def _low(data: Any) -> Low:
-    return Low(_amount(data["value"]), _moment(data["at"]), _checks(data["checks"]))
+    return Low(
+        value=_amount(data["value"]),
+        at=_moment(data["at"]),
+        checks=_checks(data["checks"]),
+        maybe_back=_optional(data["maybe_back"], _amount),
+    )
 
 
 def _reset(data: Any) -> Reset:
