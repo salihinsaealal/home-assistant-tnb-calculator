@@ -78,6 +78,8 @@ PEAK_END = time(22, 0)    # 10PM
 STORAGE_VERSION = 1
 STORAGE_KEY = "tnb_calculator_monthly_data"
 
+HOLIDAY_RETRY_DELAY = timedelta(hours=1)
+
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
     {
         vol.Required(CONF_IMPORT_ENTITY): cv.entity_id,
@@ -88,6 +90,56 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
         vol.Optional(CONF_YEAR): cv.positive_int,
     }
 )
+
+
+def _is_number(value: Any) -> bool:
+    """Whether a value from JSON can be calculated with."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _check_tariffs(tariffs: Any) -> None:
+    """Raise ValueError unless the cost calculation can use these tariffs.
+
+    Everything is optional, but what is there must have the right type.
+    """
+    def section(parent: Any, key: str, name: str) -> Dict[str, Any]:
+        value = parent.get(key, {})
+        if not isinstance(value, dict):
+            raise ValueError(f"{name} is not an object")
+        return value
+
+    def numbers(parent: Any, keys: Tuple[str, ...], name: str) -> None:
+        if not isinstance(parent, dict):
+            raise ValueError(f"{name} is not an object")
+        for key in keys:
+            if key in parent and not _is_number(parent[key]):
+                raise ValueError(f"{name}.{key} is not a number")
+
+    if not isinstance(tariffs, dict):
+        raise ValueError("tariffs is not an object")
+    for model, rates in (
+        ("non_tou", ("generation",)),
+        ("tou", ("generation_peak", "generation_offpeak")),
+    ):
+        values = section(tariffs, model, model)
+        numbers(values, ("threshold_kwh",), model)
+        for tier in ("tier1", "tier2"):
+            name = f"{model}.{tier}"
+            numbers(section(values, tier, name), rates, name)
+    numbers(
+        section(tariffs, "shared", "shared"),
+        ("capacity", "network", "retailing"),
+        "shared",
+    )
+    ict_tiers = tariffs.get("ict_tiers", [])
+    if not isinstance(ict_tiers, list):
+        raise ValueError("ict_tiers is not a list")
+    for tier in ict_tiers:
+        numbers(tier, ("min_kwh", "max_kwh", "rate_rm"), "ict_tiers")
 
 
 async def async_setup_entry(
@@ -224,6 +276,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._moved_at: Optional[str] = None
 
         self._saved_data: Optional[Dict[str, Any]] = None  # what the file holds
+        self._holiday_fetch_failed_at: Optional[datetime] = None
 
     async def _load_monthly_data(self, force_reload: bool = False) -> None:
         """Load monthly data from storage."""
@@ -351,6 +404,12 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                     "effective_date": stored_tariff.get("effective_date"),
                     "api_url": stored_tariff.get("api_url"),
                 }
+                if self._tariff_overrides["tariffs"] is not None:
+                    try:
+                        _check_tariffs(self._tariff_overrides["tariffs"])
+                    except (ValueError, OverflowError) as ex:
+                        _LOGGER.warning("Ignoring stored tariffs that cannot be used: %s", ex)
+                        self._tariff_overrides["tariffs"] = None
                 if self._tariff_overrides.get("afa_rate") is not None:
                     _LOGGER.debug("Loaded tariff override - AFA rate: %s (source: %s)", 
                                  self._tariff_overrides["afa_rate"],
@@ -600,7 +659,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             if self._tou_enabled:
                 # Fetch holidays daily
                 await self._fetch_holidays_if_needed(now)
-                now = dt_util.now()  # the fetches above can take a while
+            now = dt_util.now()  # the fetches above can take a while
+            if self._tou_enabled:
                 is_holiday = await self._is_holiday(now)
 
             # Nothing below waits until the data is saved, so a service call
@@ -1328,18 +1388,19 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                     return False
                 
                 # Validate range
-                if not (-1 <= afa_rate <= 1):
+                if not _is_number(afa_rate) or not (-1 <= afa_rate <= 1):
                     _LOGGER.error("Invalid AFA rate from API: %s (must be -1 to 1)", afa_rate)
                     return False
                 
-                # Update tariff overrides
-                self._tariff_overrides["afa_rate"] = afa_rate
-                self._tariff_overrides["source"] = TARIFF_SOURCE_API
-                self._tariff_overrides["last_updated"] = dt_util.now().isoformat()
-                self._tariff_overrides["api_url"] = url
-                
+                overrides = {
+                    **self._tariff_overrides,
+                    "afa_rate": afa_rate,
+                    "source": TARIFF_SOURCE_API,
+                    "last_updated": dt_util.now().isoformat(),
+                    "api_url": url,
+                }
                 if "effective_date" in data:
-                    self._tariff_overrides["effective_date"] = data["effective_date"]
+                    overrides["effective_date"] = data["effective_date"]
                 
                 _LOGGER.info(
                     "AFA rate fetched from API - AFA: %.4f MYR/kWh (url: %s)",
@@ -1347,6 +1408,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                     url
                 )
                 
+                self._tariff_overrides = overrides
                 await self._save_monthly_data()
                 await self.async_refresh()
                 return True
@@ -1421,25 +1483,29 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                     _LOGGER.error("Complete API response missing 'current_rate.afa_rate'")
                     return False
                 
-                if not (-1 <= afa_rate <= 1):
+                if not _is_number(afa_rate) or not (-1 <= afa_rate <= 1):
                     _LOGGER.error("Invalid AFA rate from API: %s (must be -1 to 1)", afa_rate)
                     return False
                 
-                # Extract tariffs
-                tariffs = data.get("tariffs", {})
+                # Extract tariffs (optional: without them only the AFA rate changes)
+                tariffs = data.get("tariffs")
+                if tariffs is not None:
+                    _check_tariffs(tariffs)
                 
-                # Update all tariff overrides
-                self._tariff_overrides["afa_rate"] = afa_rate
-                self._tariff_overrides["source"] = TARIFF_SOURCE_API
-                self._tariff_overrides["last_updated"] = dt_util.now().isoformat()
-                self._tariff_overrides["api_url"] = url
-                
+                # Applied at the end, so a reply that fails here changes nothing
+                overrides = {
+                    **self._tariff_overrides,
+                    "afa_rate": afa_rate,
+                    "source": TARIFF_SOURCE_API,
+                    "last_updated": dt_util.now().isoformat(),
+                    "api_url": url,
+                }
                 if current_rate.get("effective_date"):
-                    self._tariff_overrides["effective_date"] = current_rate["effective_date"]
+                    overrides["effective_date"] = current_rate["effective_date"]
                 
                 # Store full tariff data for future use
                 if tariffs:
-                    self._tariff_overrides["tariffs"] = tariffs
+                    overrides["tariffs"] = tariffs
                     
                     # Log what was fetched
                     non_tou = tariffs.get("non_tou", {})
@@ -1473,6 +1539,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                         url
                     )
                 
+                self._tariff_overrides = overrides
                 await self._save_monthly_data()
                 await self.async_refresh()
                 return True
@@ -2347,6 +2414,12 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             if last_fetch and (now - last_fetch).total_seconds() < 86400:  # 24 hours
                 return
         
+        # After a failure, wait before using up more of the user's API quota
+        failed_at = self._holiday_fetch_failed_at
+        if failed_at and timedelta(0) <= now - failed_at < HOLIDAY_RETRY_DELAY:
+            return
+        self._holiday_fetch_failed_at = now  # cleared on success
+        
         # Fetch holidays for current year
         try:
             session = async_get_clientsession(self.hass)
@@ -2394,6 +2467,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                         _LOGGER.info("Added New Year's Day %s (TNB official holiday)", new_year_date)
                     
                     self._last_holiday_fetch = now.isoformat()
+                    self._holiday_fetch_failed_at = None
                     await self._save_monthly_data()
                     _LOGGER.info("Successfully cached %d holidays for %s (matching TNB's 15 official holidays)", 
                                len([k for k in self._holiday_cache.keys() if k.startswith(year_prefix)]),
