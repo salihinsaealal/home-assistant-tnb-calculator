@@ -1,4 +1,4 @@
-# TNB AFA Rate Scraper v3.1.0
+# TNB AFA Rate Scraper v3.1.1
 
 A Docker service that fetches TNB's AFA (Automatic Fuel Adjustment) rates with **dual-strategy scraping** for reliability and instant API responses.
 
@@ -132,9 +132,10 @@ docker compose down
 
 ## Technical Details
 
-- **Version:** 3.1.0
+- **Version:** 3.1.1
 - **Base Image:** `mcr.microsoft.com/playwright/python:v1.40.0-focal`
 - **Framework:** FastAPI + Uvicorn
 - **Primary method:** Direct HTTP fetch (`aiohttp`)
 - **Fallback method:** Chromium headless (Playwright)
-- **Port:** 8001 (mapped from 8000 in container - exposed on host port 8001 for external access)
+- **Port:** 8001 (mapped from 8000 in container - exposed on host port 8001 for external access). If 8001 is taken, choose another: `AFA_PORT=8011 docker compose up -d`
+- **Forecasts:** TNB publishes forecast rates for coming months. They appear in `/complete` with `"forecast": true` and are never served as the current rate. `confirmed_for_month` is `false` until TNB confirms this month's rate.

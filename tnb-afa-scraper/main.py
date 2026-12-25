@@ -1,5 +1,5 @@
 """
-TNB AFA Rate Scraper API v3.1.0
+TNB AFA Rate Scraper API v3.1.1
 
 Dual-strategy scraping:
 1. PRIMARY: Fetch rates.js directly (fast, reliable, no browser needed)
@@ -118,6 +118,11 @@ def _validate_rates(all_rates: List[Dict[str, Any]]) -> Tuple[bool, str]:
     if current not in months_covered and prev not in months_covered:
         return False, f"Neither current ({current}) nor previous ({prev}) month covered"
     
+    try:
+        _select_current_rate(all_rates, now)
+    except ValueError as e:
+        return False, str(e)
+    
     logger.info(f"Validation passed: {len(all_rates)} rates found")
     return True, "OK"
 
@@ -137,14 +142,13 @@ def _check_need_scrape() -> Tuple[bool, str]:
     if not _cache:
         return True, "No cache exists"
     
-    # Missing current month rate (emergency)
-    if "all_rates" in _cache:
-        current_month_rates = [
-            r for r in _cache["all_rates"]
-            if r["year"] == now.year and r["start_month"] == now.month
-        ]
-        if not current_month_rates:
-            return True, "Missing current month rate"
+    # Cache written before forecasts were flagged cannot be trusted
+    if any("forecast" not in r for r in _cache.get("all_rates", [])) and _cache.get("source") == "rates.js":
+        return True, "Cache predates forecast flags"
+    
+    # This month's rate is missing or still only a forecast (checked hourly)
+    if "all_rates" in _cache and not _has_confirmed_rate(_cache["all_rates"], now):
+        return True, "Missing current month rate"
     
     # Cache is older than 24h -> re-scrape (daily refresh)
     if "last_scraped" in _cache:
@@ -248,7 +252,7 @@ async def _do_scrape_and_cache() -> Dict[str, Any]:
         if not all_rates:
             logger.info("Attempting Playwright page scrape...")
             body_text, debug_log = await _scrape_raw()
-            all_rates = _extract_rates(body_text)
+            all_rates = _extract_rate_table(body_text) or _extract_rates(body_text)
             tariffs = _extract_tariffs(body_text)
             source = "playwright"
         
@@ -276,24 +280,12 @@ async def _do_scrape_and_cache() -> Dict[str, Any]:
         
         now = datetime.now()
         
-        # Pick current month's rate
-        current = _select_current_rate(all_rates, now)
-        
         cache_data = {
             "last_scraped": now.isoformat(),
             "source": source,
             "all_rates": all_rates,
             "tariffs": tariffs,
-            "current_rate": {
-                # Pass signed value directly (negative=rebate, positive=surcharge)
-                # Integration uses: afa = import_total * afa_rate
-                # So negative reduces bill, positive increases bill — matches TNB convention
-                "afa_rate": current["rate_rm"],
-                "afa_rate_raw": current["rate_rm"],
-                "effective_date": f"{current['year']:04d}-{current['start_month']:02d}-01",
-                "period": current["period"],
-                "rate_sen": current["rate_sen"],
-            },
+            "current_rate": _build_current_rate(all_rates, now),
         }
         
         _save_cache(cache_data)
@@ -397,7 +389,10 @@ def _parse_fuel_by_month(js_text: str) -> List[Dict[str, Any]]:
     block = js_text[block_start:block_end]
     
     # Parse each "YYYY-MM": value entry
-    entries = re.findall(r'"(\d{4})-(\d{2})"\s*:\s*([+-]?\d+\.?\d*)', block)
+    # TNB marks unconfirmed months with a trailing "//forecast" comment
+    entries = re.findall(
+        r'"(\d{4})-(\d{2})"\s*:\s*([+-]?\d+\.?\d*)([^\n"]*)', block
+    )
     
     if not entries:
         raise ValueError("No FUEL_BY_MONTH entries found in rates.js")
@@ -409,7 +404,7 @@ def _parse_fuel_by_month(js_text: str) -> List[Dict[str, Any]]:
     }
     
     results = []
-    for year_str, month_str, rate_str in entries:
+    for year_str, month_str, rate_str, trailer in entries:
         year = int(year_str)
         month = int(month_str)
         rate_rm = float(rate_str)
@@ -422,6 +417,7 @@ def _parse_fuel_by_month(js_text: str) -> List[Dict[str, Any]]:
             "start_month": month,
             "end_month": month,
             "year": year,
+            "forecast": "forecast" in trailer.lower(),
         })
     
     logger.info(f"Parsed {len(results)} AFA rates from FUEL_BY_MONTH")
@@ -463,7 +459,7 @@ def _extract_tariffs_from_js(js_text: str) -> Dict[str, Any]:
 
     Returns same structure as _extract_tariffs() for API consistency:
     {
-      "non_tou": { "tier1": {"generation": ...}, "tier2": {...}, "threshold_kwh": 600 },
+      "non_tou": { "tier1": {"generation": ...}, "tier2": {...}, "threshold_kwh": 1500 },
       "tou": { "tier1": {...}, "tier2": {...}, "threshold_kwh": 1500 },
       "shared": { "capacity": ..., "network": ..., "retailing": ... },
       "ict_tiers": [ ... ]
@@ -512,8 +508,9 @@ def _extract_tariffs_from_js(js_text: str) -> Dict[str, Any]:
         if tier1_gen:
             non_tou["tier1"] = {"generation": tier1_gen}
             non_tou["tier2"] = {"generation": tier2_gen if tier2_gen else tier1_gen}
-            non_tou["threshold_kwh"] = 600
-            non_tou["note"] = "tier1 for ≤600 kWh, tier2 for >600 kWh"
+            high_usage = int(_search_float(domestic, r'HIGH_USAGE_THRESHOLD\s*:\s*(\d+)', 1500))
+            non_tou["threshold_kwh"] = high_usage
+            non_tou["note"] = f"tier1 for ≤{high_usage} kWh, tier2 for >{high_usage} kWh"
     if non_tou:
         result["non_tou"] = non_tou
     
@@ -553,6 +550,21 @@ def _extract_tariffs_from_js(js_text: str) -> Dict[str, Any]:
     if shared:
         result["shared"] = shared
     
+    # === Threshold for AFA, retail charge and service tax (dated by TNB) ===
+    protection = _extract_js_const(js_text, "DOMESTIC_PROTECTION")
+    if protection:
+        base = _search_float(protection, r'BASE_THRESHOLD\s*:\s*(\d+)')
+        expanded = _search_float(protection, r'EXPANDED_THRESHOLD\s*:\s*(\d+)')
+        start = re.search(r'START_DATE\s*:\s*"([\d-]+)"', protection)
+        end = re.search(r'END_DATE\s*:\s*"([\d-]+)"', protection)
+        if base and expanded and start and end:
+            result["protection"] = {
+                "base_threshold_kwh": int(base),
+                "expanded_threshold_kwh": int(expanded),
+                "expanded_start": start.group(1),
+                "expanded_end": end.group(1),
+            }
+    
     # === ICT Tiers from DOMESTIC ===
     if domestic:
         ict = _parse_ict_tiers(domestic)
@@ -562,14 +574,53 @@ def _extract_tariffs_from_js(js_text: str) -> Dict[str, Any]:
     return result
 
 
+def _has_confirmed_rate(all_rates: List[Dict], now: datetime) -> bool:
+    """Return True if a confirmed (non-forecast) rate covers the current month."""
+    return any(
+        r["year"] == now.year
+        and r["start_month"] <= now.month <= r["end_month"]
+        and not r.get("forecast")
+        for r in all_rates
+    )
+
+
 def _select_current_rate(all_rates: List[Dict], now: datetime) -> Dict[str, Any]:
-    """Select the rate that covers the current month."""
-    for item in all_rates:
-        if item["year"] == now.year and item["start_month"] <= now.month <= item["end_month"]:
-            return item
-    
-    # Fallback to most recent
-    return sorted(all_rates, key=lambda x: (x["year"], x["end_month"]), reverse=True)[0]
+    """Select the confirmed rate for this month, or the latest confirmed one before it.
+
+    Forecasts and future months are never returned as the current rate.
+    """
+    confirmed = [
+        r for r in all_rates
+        if not r.get("forecast") and (r["year"], r["start_month"]) <= (now.year, now.month)
+    ]
+    if not confirmed:
+        raise ValueError("No confirmed AFA rate for this month or earlier")
+    return max(confirmed, key=lambda r: (r["year"], r["end_month"]))
+
+
+def _build_current_rate(all_rates: List[Dict], now: datetime) -> Dict[str, Any]:
+    """Build the current_rate payload.
+
+    afa_rate is signed: negative=rebate, positive=surcharge.
+    """
+    current = _select_current_rate(all_rates, now)
+    return {
+        "afa_rate": current["rate_rm"],
+        "afa_rate_raw": current["rate_rm"],
+        "effective_date": f"{current['year']:04d}-{current['start_month']:02d}-01",
+        "period": current["period"],
+        "rate_sen": current["rate_sen"],
+        # False while TNB has not confirmed this month's rate yet
+        "confirmed_for_month": _has_confirmed_rate(all_rates, now),
+    }
+
+
+def _live_current_rate() -> Optional[Dict[str, Any]]:
+    """Pick the current rate at request time, so it is right after a month change."""
+    try:
+        return _build_current_rate(_cache.get("all_rates", []), datetime.now())
+    except ValueError:
+        return _cache.get("current_rate")
 
 
 def _extract_tariffs(text: str) -> Dict[str, Any]:
@@ -587,7 +638,7 @@ def _extract_tariffs(text: str) -> Dict[str, Any]:
       "non_tou": {
         "tier1": {"generation": 0.2703, "capacity": 0.0455, "network": 0.1285},
         "tier2": {"generation": 0.3703, ...},
-        "threshold_kwh": 600
+        "threshold_kwh": 1500
       },
       "tou": {
         "tier1": {"generation_peak": 0.2852, "generation_offpeak": 0.2443, ...},
@@ -707,8 +758,8 @@ def _extract_tariffs(text: str) -> Dict[str, Any]:
             "tier2": {
                 "generation": sen_to_rm(tier2_gen),
             },
-            "threshold_kwh": 600,  # From TNB: "600 kWj dan ke bawah"
-            "note": "tier1 for ≤600 kWh, tier2 for >600 kWh",
+            "threshold_kwh": 1500,  # Energy charge steps up above 1,500 kWh
+            "note": "tier1 for ≤1500 kWh, tier2 for >1500 kWh",
         }
 
     # === ToU ===
@@ -812,7 +863,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="TNB AFA Rate Scraper",
     description="Scrapes myTNB tariff page for AFA rates with smart caching and validation. Dual-strategy: rates.js direct fetch (primary) + Playwright (fallback).",
-    version="3.1.0",
+    version="3.1.1",
     lifespan=lifespan,
 )
 
@@ -823,7 +874,7 @@ async def root() -> Dict[str, Any]:
     return {
         "status": "ok",
         "service": "TNB AFA Rate Scraper",
-        "version": "3.1.0",
+        "version": "3.1.1",
         "cache_loaded": bool(_cache),
         "last_scraped": _cache.get("last_scraped"),
         "source": _cache.get("source"),
@@ -850,7 +901,7 @@ async def health_check() -> Dict[str, Any]:
     
     if _cache and "all_rates" in _cache:
         for r in _cache["all_rates"]:
-            if r["year"] == now.year and r["start_month"] == now.month:
+            if r["year"] == now.year and r["start_month"] == now.month and not r.get("forecast"):
                 current_month_exists = True
                 current_month_rate = r["rate_sen"]
             
@@ -930,13 +981,26 @@ async def _scrape_raw() -> Tuple[str, List[str]]:
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         page = await browser.new_page()
+        page.set_default_timeout(2000)  # Hidden elements would otherwise block each click for 30s
         try:
+            # TNB's page replaces itself with an error when style.css is missing (404),
+            # so hand it an empty stylesheet instead.
+            await page.route(
+                re.compile(r"/tariff/style\.css"),
+                lambda route: route.fulfill(status=200, content_type="text/css", body=""),
+            )
             debug_log.append("Navigating to page...")
-            await page.goto(AFA_URL, wait_until="networkidle", timeout=40000)
+            await page.goto(AFA_URL, wait_until="load", timeout=40000)
             debug_log.append("Page loaded, waiting for JS...")
 
             # Give the page some time for JS to render
             await page.wait_for_timeout(3000)
+            
+            # The rate table is usually visible already, so no clicking is needed
+            body_text = await page.inner_text("body")
+            if _extract_rate_table(body_text):
+                debug_log.append("Rate table visible without clicking")
+                return body_text, debug_log
             
             # Strategy 1: Try clicking accordion items by common patterns
             # The AFA section is typically in an accordion/card that needs clicking
@@ -1114,6 +1178,47 @@ def _parse_period(s: str) -> Optional[Tuple[int, int, int]]:
     start_month = positions[0][1]
     end_month = positions[-1][1]
     return start_month, end_month, year
+
+
+def _extract_rate_table(text: str) -> List[Dict[str, Any]]:
+    """Parse TNB's month-by-month table, using the rate charged to customers.
+
+    A header row of "Mei 2026<tab>Jun 2026..." is followed by several rows. Only
+    the "yang Dikenakan kepada Pengguna" row is what appears on a bill.
+    """
+    months = {
+        "jan": 1, "feb": 2, "mac": 3, "mar": 3, "apr": 4, "mei": 5, "may": 5,
+        "jun": 6, "jul": 7, "ogo": 8, "aug": 8, "sep": 9, "okt": 10, "oct": 10,
+        "nov": 11, "dis": 12, "dec": 12,
+    }
+    results: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    header: List[Tuple[int, int, str]] = []
+    for line in text.splitlines():
+        found = [
+            (int(year), months[name[:3].lower()], f"{name} {year}")
+            for name, year in re.findall(r"([A-Za-z]{3,9})\s+(20\d{2})", line)
+            if name[:3].lower() in months
+        ]
+        if len(found) >= 2 and "\t" in line:
+            header = found
+            continue
+        lower = line.lower()
+        if "dikenakan kepada pengguna" not in lower and "charged to customer" not in lower:
+            continue
+        values = re.findall(r"[+-]?\d+\.\d+", line)
+        if not header or len(values) != len(header):
+            continue
+        for (year, month, period), value in zip(header, values):
+            results[(year, month)] = {
+                "period": period,
+                "rate_sen": float(value),
+                "rate_rm": round(float(value) / 100, 6),
+                "start_month": month,
+                "end_month": month,
+                "year": year,
+                "forecast": False,
+            }
+    return [results[key] for key in sorted(results)]
 
 
 def _extract_rates(text: str) -> List[Dict[str, Any]]:
@@ -1323,32 +1428,19 @@ async def get_afa_simple() -> Dict[str, Any]:
 
     Note: afa_rate is signed (negative=rebate, positive=surcharge).
     """
-    if not _cache or "current_rate" not in _cache:
-        # Cache not ready yet (still loading from background startup scrape)
-        if _cache and "all_rates" in _cache:
-            # Partial cache: use all_rates to derive current rate
-            now = datetime.now()
-            current = _select_current_rate(_cache["all_rates"], now)
-            return {
-                "afa_rate": current["rate_rm"],
-                "afa_rate_raw": current["rate_rm"],
-                "effective_date": f"{current['year']:04d}-{current['start_month']:02d}-01",
-                "period": current.get("period"),
-                "last_scraped": _cache.get("last_scraped"),
-                "source": _cache.get("source", "legacy"),
-            }
+    current = _live_current_rate() if _cache else None
+    if not current:
         raise HTTPException(
             status_code=503,
             detail="Cache not yet loaded. Server is still fetching data from TNB. Try again in a few seconds."
         )
-    
-    current = _cache["current_rate"]
     
     return {
         "afa_rate": current["afa_rate"],          # Signed (neg=rebate, pos=surcharge)
         "afa_rate_raw": current.get("afa_rate_raw", current["afa_rate"]),
         "effective_date": current["effective_date"],
         "period": current.get("period"),
+        "confirmed_for_month": current.get("confirmed_for_month"),
         "last_scraped": _cache.get("last_scraped"),
         "source": _cache.get("source"),
     }
@@ -1390,7 +1482,7 @@ async def get_all_rates() -> Dict[str, Any]:
     return {
         "last_scraped": _cache.get("last_scraped"),
         "source": _cache.get("source"),
-        "current_rate": _cache.get("current_rate"),
+        "current_rate": _live_current_rate(),
         "all_rates": _cache.get("all_rates", []),
     }
 
@@ -1427,7 +1519,7 @@ async def get_complete_data() -> Dict[str, Any]:
     return {
         "last_scraped": _cache.get("last_scraped"),
         "source": _cache.get("source"),
-        "current_rate": _cache.get("current_rate"),
+        "current_rate": _live_current_rate(),
         "all_rates": enriched_rates,
         "tariffs": _cache.get("tariffs", {}),
         "metadata": {
@@ -1462,7 +1554,7 @@ async def get_debug_data() -> Dict[str, Any]:
         debug_log.append(f"rates.js failed: {e}")
         # Fallback to Playwright
         body_text, debug_log = await _scrape_raw()
-        all_rates = _extract_rates(body_text)
+        all_rates = _extract_rate_table(body_text) or _extract_rates(body_text)
         tariffs = _extract_tariffs(body_text)
         
         # Find lines containing tariff-related keywords
