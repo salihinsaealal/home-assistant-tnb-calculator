@@ -320,9 +320,13 @@ def merge(
     it: the older one still decides the days before.
 
     With keep_later_period, `newer` may be an out-of-date copy: if its period
-    starts before the older one's, only periods not known yet are taken from it.
+    starts before the older one's, or on the same day and ends before it, only
+    periods not known yet are taken from it.
     """
-    if keep_later_period and newer.protection.start < older.protection.start:
+    if keep_later_period and (newer.protection.start, newer.protection.end) < (
+        older.protection.start,
+        older.protection.end,
+    ):
         known = {period.start for period in (older.protection, *older.past)}
         missing = tuple(
             period
