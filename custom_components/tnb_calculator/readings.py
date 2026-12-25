@@ -229,11 +229,11 @@ def _rise(
     if rise < NOISE_KWH:
         return state, []
 
-    if rise > _allowance(state.moved_at, now) + NOISE_KWH:
+    if rise - already > _allowance(state.moved_at, now) + NOISE_KWH:
         if (
             pending
             and state.last < pending.from_value
-            and _is_old_level(pending, reading, now)
+            and _is_old_level(state, reading, now)
         ):
             return _return_from_jump(state, reading, now)
         return _set_aside(state, reading, now), []
@@ -253,7 +253,7 @@ def _fall(
 ) -> tuple[MeterState, list[Span]]:
     """Handle a reading below the baseline."""
     pending = state.pending
-    if pending and _is_old_level(pending, reading, now):
+    if pending and _is_old_level(state, reading, now):
         # A small dip beside a jump can also land here; a return undoes most
         # of the jump.
         jump = pending.to_value - pending.from_value
@@ -301,10 +301,14 @@ def _set_aside(state: MeterState, reading: float, now: datetime) -> MeterState:
 # --- Undoing a jump or a reset ----------------------------------------------
 
 
-def _is_old_level(pending: Pending, reading: float, now: datetime) -> bool:
+def _is_old_level(state: MeterState, reading: float, now: datetime) -> bool:
     """Whether a reading is where the meter would be had it never jumped."""
+    pending = state.pending
     above = reading - pending.from_value
-    return -NOISE_KWH <= above <= _allowance(pending.start, now) + NOISE_KWH
+    # Usage since the jump is already in `counted`, so only the time since the
+    # meter last moved can hide more.
+    limit = pending.counted + _allowance(state.moved_at, now)
+    return -NOISE_KWH <= above <= limit + NOISE_KWH
 
 
 def _return_from_jump(
@@ -318,7 +322,7 @@ def _return_from_jump(
     before = replace(
         state,
         last=pending.from_value,
-        moved_at=pending.start,
+        moved_at=min(pending.start, state.moved_at),
         low=None,
         reset=reset,
         pending=None,
