@@ -5,11 +5,11 @@ A Docker service that fetches TNB's AFA (Automatic Fuel Adjustment) rates with *
 ## Features
 
 - **Dual Strategy**: Primary: fetches `rates.js` directly (authoritative JS source from TNB, < 1s). Fallback: Playwright headless browser
-- **Smart Caching**: Daily refresh at 6am, keeps previous cache if new scrape fails
+- **Smart Caching**: Daily refresh from 6am, keeps previous cache if new scrape fails
 - **Instant Responses**: API calls return cached data (< 10ms)
 - **Non-blocking Startup**: Server starts immediately, cache loads in background
 - **Persistent Storage**: Cache survives container restarts
-- **Manual Refresh**: Force re-scrape when needed
+- **Manual Refresh**: Re-scrape when needed, at most once per 10 minutes
 
 ## Requirements
 
@@ -43,8 +43,39 @@ curl http://localhost:8001/afa/simple
 | `/afa/simple` | GET | Current month's AFA rate | Instant (cached) |
 | `/afa/all` | GET | All AFA rates (all periods) | Instant (cached) |
 | `/complete` | GET | Complete tariff data (AFA + base rates + ICT) | Instant (cached) |
-| `/refresh` | GET | Force re-scrape all data | < 3s (rates.js) |
-| `/debug` | GET | Debug info + raw scrape | Varies |
+| `/refresh` | GET | Re-scrape all data (see below) | < 3s (rates.js) |
+| `/debug` | GET | Debug info + raw scrape; off by default | Varies |
+
+### `/refresh`
+
+TNB is contacted at most once per 10 minutes. Scheduled and failed fetches count towards this, and only one fetch runs at a time.
+
+```json
+{
+    "status": "cached",
+    "source": "rates.js",
+    "afa_rate": 0.0379,
+    "afa_rate_raw": 0.0379,
+    "effective_date": "2026-12-01",
+    "last_scraped": "2026-12-26T06:00:00",
+    "all_rates_count": 21,
+    "next_refresh_in_seconds": 480
+}
+```
+
+- `status` is `refreshed` when new rates were just saved. It is `cached` when the saved rates are returned instead, because TNB was contacted recently or the new fetch failed (see the logs).
+- `next_refresh_in_seconds` is only present with `cached`.
+- HTTP 503 means there are no saved rates to return yet.
+
+### `/debug`
+
+Returns 404 unless the service runs with `AFA_DEBUG=1`:
+
+```bash
+AFA_DEBUG=1 docker compose up -d
+```
+
+It contacts TNB, so it shares the 10 minute limit with `/refresh` and answers 429 when called too soon.
 
 ### Response Format (`/afa/simple`)
 
@@ -105,10 +136,17 @@ automation:
 2. Loads the TNB tariff page and extracts table data
 3. Parses rates and periods from page text
 
+### Schedule
+- Fetches once a day, as soon as possible after 6am if nothing has succeeded since then
+- Checks hourly while this month's rate is missing or only a forecast
+- After a failure: retries every 6 hours (up to 4 attempts), and never more than one scheduled attempt an hour
+
 ### Safety
 - If validation fails on new scrape → keeps previous cache
 - If both strategies fail → keeps previous cache
-- Validation requires ≥3 rates, valid range, and current/prev month coverage
+- Validation requires ≥3 rates, valid range, current/prev month coverage, each month once, and no confirmed month after an unconfirmed one
+- A month in `rates.js` is confirmed only if its comment is empty or `update-monthly`; commented-out entries are ignored
+- A separate comment line about forecasts inside `FUEL_BY_MONTH` rejects the file
 
 ## Troubleshooting
 

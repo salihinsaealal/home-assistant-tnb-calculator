@@ -6,9 +6,11 @@ Dual-strategy scraping:
 2. FALLBACK: Playwright headless browser (for page text parsing fallback)
 
 Smart Caching Strategy:
-- Daily schedule: every day at 6am (checks if fresh data exists)
-- 24h cache TTL: re-scrapes if last scrape > 24h old
-- On failure: keeps previous cache, retries every 6h (max 4 attempts)
+- Daily schedule: fetches once there has been no success since 6am
+- Checks hourly while this month's rate is missing or only a forecast
+- On failure: keeps previous cache, retries every 6h (max 4 attempts),
+  never more than one scheduled attempt an hour
+- One live fetch at a time; /refresh and /debug at most one per 10 minutes
 - Stricter validation: rejects if <3 rates, out-of-range values, or missing month
 - Prev rate retention: if new scrape fails validation, old cache is preserved
 
@@ -17,17 +19,18 @@ GET /           -> health check
 GET /health     -> detailed monitoring status
 GET /afa/simple -> cached current month rate (signed: negative=rebate, positive=surcharge)
 GET /complete   -> all rates + tariffs (cached)
-GET /refresh    -> force re-scrape
-GET /debug      -> debug info (triggers live scrape)
+GET /refresh    -> re-scrape, or saved rates if TNB was contacted recently
+GET /debug      -> debug info (live scrape); 404 unless AFA_DEBUG=1
 """
 
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -44,14 +47,20 @@ CACHE_FILE = Path("/app/data/afa_cache.json")
 INDEX_URL = "https://www.mytnb.com.my/tariff/index.html"
 RATES_JS_BASE = "https://www.mytnb.com.my/tariff/js/rates.js"
 AFA_URL = "https://www.mytnb.com.my/tariff/index.html#afa"
+MIN_FETCH_INTERVAL = 600  # seconds between live fetches asked for over HTTP
 
 # Global cache (in-memory, backed by file)
 _cache: Dict[str, Any] = {}
 _scheduler_task: Optional[asyncio.Task] = None
+# Held during every live fetch. Made on first use: Python 3.8 binds a lock to
+# the event loop it is created in.
+_fetch_lock: Optional[asyncio.Lock] = None
 
 # Retry state for smart scheduling
 _retry_state: Dict[str, Any] = {
-    "last_attempt": None,
+    "last_attempt": None,  # last fetch that could update the cache
+    "last_live_fetch": None,  # last contact with TNB, including /debug
+    "daily_run": None,  # the 6am the scheduler has already run for
     "consecutive_failures": 0,
     "last_success": None,
     "last_scrape_duration": 0.0,
@@ -107,6 +116,17 @@ def _validate_rates(all_rates: List[Dict[str, Any]]) -> Tuple[bool, str]:
         if not (-2.0 <= rate_rm <= 2.0):
             return False, f"Rate {rate_rm} out of valid range (-2 to +2 RM/kWh)"
     
+    # TNB lists each month once and confirms months in order
+    months = [(r["year"], r["start_month"]) for r in all_rates]
+    if len(set(months)) != len(months):
+        return False, "A month is listed twice"
+    confirmed = [m for m, r in zip(months, all_rates) if not r.get("forecast")]
+    unconfirmed = [m for m, r in zip(months, all_rates) if r.get("forecast")]
+    if confirmed and unconfirmed and max(confirmed) > min(unconfirmed):
+        return False, (
+            f"{max(confirmed)} is confirmed but {min(unconfirmed)} is not"
+        )
+    
     # Check for current or previous month coverage
     now = datetime.now()
     months_covered = {(r["year"], r["start_month"]) for r in all_rates}
@@ -127,11 +147,30 @@ def _validate_rates(all_rates: List[Dict[str, Any]]) -> Tuple[bool, str]:
     return True, "OK"
 
 
+def _last_six_am(now: datetime) -> datetime:
+    """Return the latest 6am that is not after `now`."""
+    six = now.replace(hour=6, minute=0, second=0, microsecond=0)
+    return six if now >= six else six - timedelta(days=1)
+
+
+def _succeeded_since(moment: datetime) -> bool:
+    """Return True if the saved rates were fetched at or after `moment`."""
+    try:
+        return datetime.fromisoformat(_cache["last_scraped"]) >= moment
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _rate_missing(now: datetime) -> bool:
+    """Return True if there is no confirmed rate for this month."""
+    if not _cache:
+        return True
+    return "all_rates" in _cache and not _has_confirmed_rate(_cache["all_rates"], now)
+
+
 def _check_need_scrape() -> Tuple[bool, str]:
     """
     Check if we need to scrape based on cache status.
-    
-    24h cache TTL: re-scrapes daily.
     
     Returns:
         Tuple of (should_scrape, reason)
@@ -147,75 +186,99 @@ def _check_need_scrape() -> Tuple[bool, str]:
         return True, "Cache predates forecast flags"
     
     # This month's rate is missing or still only a forecast (checked hourly)
-    if "all_rates" in _cache and not _has_confirmed_rate(_cache["all_rates"], now):
+    if _rate_missing(now):
         return True, "Missing current month rate"
     
-    # Cache is older than 24h -> re-scrape (daily refresh)
-    if "last_scraped" in _cache:
-        try:
-            last_scraped = datetime.fromisoformat(_cache["last_scraped"])
-            hours_old = (now - last_scraped).total_seconds() / 3600
-            if hours_old > 24:
-                return True, f"Cache older than 24 hours ({hours_old:.0f}h old)"
-        except Exception:
-            return True, "Invalid last_scraped timestamp"
+    # Daily refresh
+    if not _succeeded_since(_last_six_am(now)):
+        return True, "No successful scrape since 6am"
     
-    return False, "Cache is recent (< 24h old)"
+    return False, "Scraped successfully since 6am"
+
+
+def _seconds_until_fetch_allowed() -> int:
+    """Return how long /refresh and /debug must still wait; 0 if not at all."""
+    last = _retry_state["last_live_fetch"]
+    if last is None:
+        return 0
+    elapsed = (datetime.now() - last).total_seconds()
+    # A negative age means the clock was set back; do not block on that.
+    if not 0 <= elapsed < MIN_FETCH_INTERVAL:
+        return 0
+    return math.ceil(MIN_FETCH_INTERVAL - elapsed)
+
+
+def _get_fetch_lock() -> asyncio.Lock:
+    global _fetch_lock
+    if _fetch_lock is None:
+        _fetch_lock = asyncio.Lock()
+    return _fetch_lock
+
+
+async def _scrape_if_allowed() -> bool:
+    """Scrape unless TNB was contacted recently; return True if it scraped.
+
+    A caller that waited for another fetch finds it recent, so does not repeat
+    it. Failures are logged and counted by _do_scrape_and_cache.
+    """
+    async with _get_fetch_lock():
+        if _seconds_until_fetch_allowed():
+            return False
+        now = datetime.now()
+        _retry_state["last_attempt"] = _retry_state["last_live_fetch"] = now
+        try:
+            await _do_scrape_and_cache()
+        except Exception:
+            pass  # there are no saved rates to return
+        return True
+
+
+async def _scheduler_tick() -> None:
+    """Scrape if the schedule or the retry rules call for it now."""
+    now = datetime.now()
+    slot = _last_six_am(now)
+    failures = _retry_state["consecutive_failures"]
+    last_attempt = _retry_state["last_attempt"]
+    hours_since = (
+        (now - last_attempt).total_seconds() / 3600 if last_attempt else None
+    )
+    daily_due = _retry_state["daily_run"] != slot and not _succeeded_since(slot)
+    reason = None
+    
+    # Reason 1: this month's rate is missing (checked every hour)
+    if _rate_missing(now):
+        reason = "Missing current month rate"
+    # Reason 2: nothing fetched since 6am, however late we woke up
+    elif daily_due:
+        reason = "Daily scheduled scrape"
+    # Reason 3: pending retries after a failed scrape
+    elif failures >= 4:
+        logger.warning("Max retries (4) reached. Will retry on next daily schedule.")
+        _retry_state["consecutive_failures"] = 0
+    elif failures > 0 and hours_since is not None and hours_since >= 6:
+        reason = f"Retry attempt {failures + 1}/4 (last attempt: {hours_since:.1f}h ago)"
+    
+    if reason is None:
+        return
+    # At most one attempt an hour after failures
+    if failures > 0 and hours_since is not None and 0 <= hours_since < 1:
+        return
+    
+    logger.info(f"Scrape due: {reason}")
+    if await _scrape_if_allowed() and daily_due:
+        _retry_state["daily_run"] = slot
 
 
 async def _scheduled_scraper():
     """
     Smart background scheduler:
-    - Scrape every day at 6am (if cache older than 24h)
+    - Scrape once a day, when nothing has succeeded since 6am
     - Retry every 6 hours if failed (max 4 attempts = 24h)
-    - Emergency scrape if current month is missing
+    - Check hourly while the current month is missing
     - Preserves previous cache if new scrape fails validation
     """
-    global _retry_state
-    
     while True:
-        now = datetime.now()
-        
-        # Check if we need to scrape
-        should_scrape = False
-        reason = ""
-        
-        # Reason 1: It's 6am (daily primary schedule)
-        if now.hour == 6:
-            need_scrape, check_reason = _check_need_scrape()
-            if need_scrape:
-                should_scrape = True
-                reason = f"Daily scheduled scrape: {check_reason}"
-            else:
-                logger.info(f"Skipping daily scrape: {check_reason}")
-        
-        # Reason 2: Emergency — current month missing (checked every hour)
-        need_scrape_now, check_reason_now = _check_need_scrape()
-        if need_scrape_now and "Missing current month" in check_reason_now:
-            should_scrape = True
-            reason = f"Emergency: {check_reason_now}"
-        
-        # Reason 3: Pending retries after failed scrape
-        if not should_scrape and _retry_state["consecutive_failures"] > 0:
-            last_attempt = _retry_state.get("last_attempt")
-            if last_attempt:
-                hours_since = (now - last_attempt).total_seconds() / 3600
-                if hours_since >= 6 and _retry_state["consecutive_failures"] < 4:
-                    should_scrape = True
-                    reason = f"Retry attempt {_retry_state['consecutive_failures'] + 1}/4 (last attempt: {hours_since:.1f}h ago)"
-                elif _retry_state["consecutive_failures"] >= 4:
-                    logger.warning("Max retries (4) reached. Will retry on next daily schedule.")
-                    _retry_state["consecutive_failures"] = 0
-        
-        if should_scrape:
-            logger.info(f"Scrape triggered: {reason}")
-            _retry_state["last_attempt"] = now
-            
-            try:
-                await _do_scrape_and_cache()
-            except Exception as e:
-                logger.error(f"Scrape failed: {e}")
-        
+        await _scheduler_tick()
         # Sleep for 1 hour before checking again
         await asyncio.sleep(3600)
 
@@ -245,6 +308,8 @@ async def _do_scrape_and_cache() -> Dict[str, Any]:
             tariffs = _extract_tariffs_from_js(js_text)
             source = "rates.js"
             logger.info(f"rates.js fetch successful: {len(all_rates)} rates found")
+        except _RejectedRates:
+            raise  # the browser would show these months without their markers
         except Exception as e:
             logger.warning(f"rates.js fetch failed: {e}. Falling back to Playwright...")
         
@@ -268,15 +333,7 @@ async def _do_scrape_and_cache() -> Dict[str, Any]:
         is_valid, validation_msg = _validate_rates(all_rates)
         
         if not is_valid:
-            logger.error(f"Scrape validation failed ({source}): {validation_msg}")
-            _retry_state["consecutive_failures"] += 1
-            
-            # Keep old cache if validation fails
-            if _cache:
-                logger.warning("Keeping old cache due to validation failure")
-                return _cache
-            else:
-                raise ValueError(f"Scrape validation failed: {validation_msg}")
+            raise ValueError(f"Scrape validation failed ({source}): {validation_msg}")
         
         now = datetime.now()
         
@@ -304,7 +361,7 @@ async def _do_scrape_and_cache() -> Dict[str, Any]:
         scrape_duration = (datetime.now() - scrape_start).total_seconds()
         _retry_state["last_scrape_duration"] = scrape_duration
         _retry_state["consecutive_failures"] += 1
-        logger.error(f"Scrape failed after {scrape_duration:.2fs}: {e}")
+        logger.error("Scrape failed after %.2fs: %r", scrape_duration, e)
         
         # Keep old cache if scrape fails
         if _cache:
@@ -350,6 +407,40 @@ async def _fetch_rates_js() -> str:
             return text
 
 
+class _RejectedRates(ValueError):
+    """rates.js was read, but which months are confirmed cannot be told."""
+
+
+# Strings are matched too, so that "//" inside one does not start a comment.
+_JS_TOKEN = re.compile(
+    r""" "(?:\\.|[^"\\\n])*" | '(?:\\.|[^'\\\n])*' | `(?:\\.|[^`\\])*`
+    | (?P<comment> //[^\n]* | /\*.*?(?:\*/|\Z) )""",
+    re.VERBOSE | re.DOTALL,
+)
+
+
+def _split_comments(js_text: str) -> Tuple[str, List[Tuple[int, str]]]:
+    """Separate JavaScript comments from the code.
+
+    Returns:
+        The text with comments blanked out (same length and line breaks), and
+        each comment as (offset, text without its delimiters).
+    """
+    comments: List[Tuple[int, str]] = []
+
+    def blank(match: "re.Match") -> str:
+        comment = match.group("comment")
+        if comment is None:
+            return match.group(0)
+        body = comment[2:]
+        if comment.startswith("/*") and body.endswith("*/"):
+            body = body[:-2]
+        comments.append((match.start(), body.strip()))
+        return re.sub(r"[^\n]", " ", comment)
+
+    return _JS_TOKEN.sub(blank, js_text), comments
+
+
 def _parse_fuel_by_month(js_text: str) -> List[Dict[str, Any]]:
     """Parse FUEL_BY_MONTH object from rates.js.
 
@@ -366,18 +457,24 @@ def _parse_fuel_by_month(js_text: str) -> List[Dict[str, Any]]:
     Integration uses: afa = import_total * afa_rate
     So signed values work correctly with the integration.
 
+    A month is confirmed when its line has no comment, or only
+    "update-monthly"; any other comment makes it a forecast. Commented-out
+    entries are ignored.
+
     Returns:
         List of rate dicts with year, start_month, end_month, rate_rm, rate_sen, period
     """
+    code, comments = _split_comments(js_text)
+    
     # Extract the FUEL_BY_MONTH block using balanced brace matching
-    start_match = re.search(r'const\s+FUEL_BY_MONTH\s*=\s*\{', js_text)
+    start_match = re.search(r'const\s+FUEL_BY_MONTH\s*=\s*\{', code)
     if not start_match:
         raise ValueError("FUEL_BY_MONTH not found in rates.js")
     
     block_start = start_match.end()
     depth = 1
     block_end = block_start
-    for i, c in enumerate(js_text[block_start:]):
+    for i, c in enumerate(code[block_start:]):
         if c == '{':
             depth += 1
         elif c == '}':
@@ -386,16 +483,30 @@ def _parse_fuel_by_month(js_text: str) -> List[Dict[str, Any]]:
                 block_end = block_start + i
                 break
     
-    block = js_text[block_start:block_end]
-    
     # Parse each "YYYY-MM": value entry
-    # TNB marks unconfirmed months with a trailing "//forecast" comment
-    entries = re.findall(
-        r'"(\d{4})-(\d{2})"\s*:\s*([+-]?\d+\.?\d*)([^\n"]*)', block
-    )
+    entry = re.compile(r'"(\d{4})-(\d{2})"\s*:\s*([+-]?\d+\.?\d*)')
+    entries = list(entry.finditer(code, block_start, block_end))
     
     if not entries:
         raise ValueError("No FUEL_BY_MONTH entries found in rates.js")
+    
+    def line_of(offset: int) -> int:
+        return code.count("\n", 0, offset)
+    
+    entry_lines = {line_of(m.start()) for m in entries}
+    marked = set()  # lines whose comment leaves their entries unconfirmed
+    for offset, text in comments:
+        if not block_start <= offset < block_end:
+            continue
+        line = line_of(offset)
+        if line in entry_lines:
+            if text.lstrip("*").strip().lower() not in ("", "update-monthly"):
+                marked.add(line)
+        # A comment about forecasts on its own line could cover the entries
+        # below it, which would then pass as confirmed. A commented-out entry
+        # is just ignored.
+        elif "forecast" in text.lower() and not entry.match(text):
+            raise _RejectedRates(f"Unclear forecast comment: {text[:80]!r}")
     
     month_names = {
         1: "Januari", 2: "Februari", 3: "Mac", 4: "April",
@@ -404,7 +515,8 @@ def _parse_fuel_by_month(js_text: str) -> List[Dict[str, Any]]:
     }
     
     results = []
-    for year_str, month_str, rate_str, trailer in entries:
+    for match in entries:
+        year_str, month_str, rate_str = match.groups()
         year = int(year_str)
         month = int(month_str)
         rate_rm = float(rate_str)
@@ -417,7 +529,7 @@ def _parse_fuel_by_month(js_text: str) -> List[Dict[str, Any]]:
             "start_month": month,
             "end_month": month,
             "year": year,
-            "forecast": "forecast" in trailer.lower(),
+            "forecast": line_of(match.start()) in marked,
         })
     
     logger.info(f"Parsed {len(results)} AFA rates from FUEL_BY_MONTH")
@@ -466,6 +578,7 @@ def _extract_tariffs_from_js(js_text: str) -> Dict[str, Any]:
     }
     """
     result: Dict[str, Any] = {}
+    js_text = _split_comments(js_text)[0]
     
     def _search_float(block: Optional[str], pattern: str, default: float = 0.0) -> float:
         """Search for a float value in a JS block using regex."""
@@ -826,7 +939,7 @@ async def _run_startup_scrape():
                 logger.info(f"Cache is fresh ({reason}), skipping startup scrape")
                 return
         
-        await _do_scrape_and_cache()
+        await _scrape_if_allowed()
     except Exception as e:
         logger.error("Startup background scrape failed: %s", e)
 
@@ -965,7 +1078,7 @@ async def health_check() -> Dict[str, Any]:
         },
         "next_scheduled_scrape": {
             "hour": 6,
-            "description": "Every day at 6am (skips if cache < 24h old)",
+            "description": "Every day from 6am (skips if already scraped since 6am)",
         },
     }
 
@@ -1449,23 +1562,37 @@ async def get_afa_simple() -> Dict[str, Any]:
 @app.get("/refresh")
 async def refresh_all() -> Dict[str, Any]:
     """
-    Force a re-scrape of TNB website and update cache.
+    Re-scrape the TNB website and update cache.
     Use this if you need fresh data immediately.
+    
+    TNB is contacted at most once per 10 minutes. Otherwise, or if the scrape
+    fails, the saved rates are returned with "status": "cached".
     
     Returns summary of refreshed data.
     """
     logger.info("Manual refresh triggered via /refresh")
-    cache_data = await _do_scrape_and_cache()
+    fetched = await _scrape_if_allowed()
+    refreshed = fetched and _retry_state["consecutive_failures"] == 0
+    wait = _seconds_until_fetch_allowed()
+    current = _live_current_rate() if _cache else None
+    if not current:
+        raise HTTPException(
+            status_code=503,
+            detail=f"No rates are saved yet and TNB was contacted recently without saving any. Try again in {wait} seconds.",
+        )
     
-    return {
-        "status": "refreshed",
-        "source": cache_data.get("source"),
-        "afa_rate": cache_data["current_rate"]["afa_rate"],          # Signed
-        "afa_rate_raw": cache_data["current_rate"].get("afa_rate_raw"),
-        "effective_date": cache_data["current_rate"]["effective_date"],
-        "last_scraped": cache_data["last_scraped"],
-        "all_rates_count": len(cache_data["all_rates"]),
+    reply = {
+        "status": "refreshed" if refreshed else "cached",
+        "source": _cache.get("source"),
+        "afa_rate": current["afa_rate"],          # Signed
+        "afa_rate_raw": current.get("afa_rate_raw"),
+        "effective_date": current["effective_date"],
+        "last_scraped": _cache.get("last_scraped"),
+        "all_rates_count": len(_cache.get("all_rates", [])),
     }
+    if not refreshed:
+        reply["next_refresh_in_seconds"] = wait
+    return reply
 
 
 @app.get("/afa/all")
@@ -1534,8 +1661,24 @@ async def get_complete_data() -> Dict[str, Any]:
 async def get_debug_data() -> Dict[str, Any]:
     """Debug endpoint - performs LIVE scrape (slow) to see raw data.
     
-    Uses rates.js first, falls back to Playwright.
+    Uses rates.js first, falls back to Playwright. Off unless AFA_DEBUG=1.
+    Shares the lock and the 10 minute limit with /refresh.
     """
+    if os.environ.get("AFA_DEBUG") != "1":
+        raise HTTPException(status_code=404, detail="Not Found")
+    async with _get_fetch_lock():
+        wait = _seconds_until_fetch_allowed()
+        if wait:
+            raise HTTPException(
+                status_code=429,
+                detail=f"TNB was contacted recently. Try again in {wait} seconds.",
+            )
+        _retry_state["last_live_fetch"] = datetime.now()
+        return await _debug_scrape()
+
+
+async def _debug_scrape() -> Dict[str, Any]:
+    """Scrape for /debug without saving anything."""
     now = datetime.now()
     source = "rates.js"
     all_rates = []
