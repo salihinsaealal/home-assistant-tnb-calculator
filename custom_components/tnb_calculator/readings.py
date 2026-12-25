@@ -49,6 +49,7 @@ class Pending:
     end: datetime  # time of the latest jump
     checks: int
     counted: float  # normal usage counted since the jump
+    gap_hours: float = 0.0  # how long the meter stood still before the first jump
 
     @property
     def confirmed(self) -> bool:
@@ -97,7 +98,7 @@ class MeterState:
         try:
             state = cls(
                 entity_id=data["entity_id"],
-                last=_optional(data["last"], _kwh),
+                last=_optional(data["last"], _amount),
                 moved_at=_optional(data["moved_at"], _moment),
                 low=_optional(data["low"], _low),
                 reset=_optional(data["reset"], _reset),
@@ -167,7 +168,7 @@ def migrate(
     if unit != "kWh":
         return fresh
     try:
-        last = _kwh(month.get(f"{prefix}_last"))
+        last = _amount(month.get(f"{prefix}_last"))
     except ValueError:
         return fresh
     if last == 0:
@@ -294,6 +295,7 @@ def _set_aside(state: MeterState, reading: float, now: datetime) -> MeterState:
             end=now,
             checks=1,
             counted=0.0,
+            gap_hours=_hours(state.moved_at, now),
         )
     return replace(state, last=reading, moved_at=now, pending=pending)
 
@@ -305,9 +307,9 @@ def _is_old_level(state: MeterState, reading: float, now: datetime) -> bool:
     """Whether a reading is where the meter would be had it never jumped."""
     pending = state.pending
     above = reading - pending.from_value
-    # Usage since the jump is already in `counted`, so only the time since the
-    # meter last moved can hide more.
-    limit = pending.counted + _allowance(state.moved_at, now)
+    # Usage since the jump is already in `counted`. Only the times the meter
+    # stood still, before the jump and since it last moved, can hide more.
+    limit = pending.counted + _allowance(state.moved_at, now, pending.gap_hours)
     return -NOISE_KWH <= above <= limit + NOISE_KWH
 
 
@@ -376,9 +378,14 @@ def _add_to_reset(state: MeterState, kwh: float) -> MeterState:
 # --- Time -------------------------------------------------------------------
 
 
-def _allowance(since: datetime, now: datetime) -> float:
+def _hours(since: datetime, now: datetime) -> float:
+    """Return the time passed, or 0 when the clock was moved back."""
+    return max(0.0, (now - since) / timedelta(hours=1))
+
+
+def _allowance(since: datetime, now: datetime, extra_hours: float = 0.0) -> float:
     """Return the largest rise believed after this much time."""
-    hours = max(0.0, (now - since) / timedelta(hours=1))
+    hours = _hours(since, now) + extra_hours
     return min(ALLOWANCE_KWH + ALLOWANCE_KW * hours, MAX_AUTOMATIC_KWH)
 
 
@@ -418,11 +425,11 @@ def _optional(value: Any, parse: Callable[[Any], Any]) -> Any:
     return None if value is None else parse(value)
 
 
-def _kwh(value: Any) -> float:
+def _amount(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"not a number: {value!r}")
     if not math.isfinite(value) or value < 0:
-        raise ValueError(f"not an energy value: {value!r}")
+        raise ValueError(f"not a usable amount: {value!r}")
     return float(value)
 
 
@@ -442,26 +449,27 @@ def _checks(value: Any) -> int:
 
 
 def _low(data: Any) -> Low:
-    return Low(_kwh(data["value"]), _moment(data["at"]), _checks(data["checks"]))
+    return Low(_amount(data["value"]), _moment(data["at"]), _checks(data["checks"]))
 
 
 def _reset(data: Any) -> Reset:
     return Reset(
-        old_last=_kwh(data["old_last"]),
+        old_last=_amount(data["old_last"]),
         old_moved_at=_moment(data["old_moved_at"]),
         at=_moment(data["at"]),
-        level=_kwh(data["level"]),
-        counted=_kwh(data["counted"]),
+        level=_amount(data["level"]),
+        counted=_amount(data["counted"]),
     )
 
 
 def _pending(data: Any) -> Pending:
     return Pending(
-        kwh=_kwh(data["kwh"]),
-        from_value=_kwh(data["from_value"]),
-        to_value=_kwh(data["to_value"]),
+        kwh=_amount(data["kwh"]),
+        from_value=_amount(data["from_value"]),
+        to_value=_amount(data["to_value"]),
         start=_moment(data["start"]),
         end=_moment(data["end"]),
         checks=_checks(data["checks"]),
-        counted=_kwh(data["counted"]),
+        counted=_amount(data["counted"]),
+        gap_hours=_amount(data["gap_hours"]),
     )
