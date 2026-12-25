@@ -16,7 +16,13 @@ from .sensor import TNBDataCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.SWITCH, Platform.TEXT, Platform.BUTTON]
+PLATFORMS: list[Platform] = [
+    Platform.SENSOR,
+    Platform.SWITCH,
+    Platform.TEXT,
+    Platform.BUTTON,
+    Platform.NUMBER,
+]
 
 # Service schemas
 SERVICE_COMPARE_BILL_SCHEMA = vol.Schema({
@@ -476,6 +482,7 @@ Monthly Export: {coordinator.data.get('export_energy', 0):.2f} kWh
         webhook_url = f"{hass.config.external_url or hass.config.internal_url}/api/webhook/{webhook_id}"
         _LOGGER.info("TNB Calculator tariff webhook registered: %s", webhook_url)
 
+        coordinator.start_rate_checks(entry)
         return True
 
     except ConfigEntryNotReady:

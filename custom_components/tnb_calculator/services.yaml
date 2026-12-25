@@ -226,7 +226,8 @@ set_afa_rate:
     
     🔄 Use this when you want to manually override the AFA rate without calling an API.
     
-    💡 The AFA rate is applied to usage above 600 kWh.
+    💡 The AFA rate is applied to all usage of a billing cycle that is above the AFA threshold
+    (800 kWh until 31 December 2026, see the AFA Threshold entity).
     
     📝 Note: Use `fetch_afa_rate` or `fetch_all_rates` to get rates from API instead.
     
@@ -236,7 +237,7 @@ set_afa_rate:
       name: AFA Rate (MYR/kWh)
       description: |
         AFA (Automatic Fuel Adjustment) rate in MYR per kWh.
-        Applied when monthly usage exceeds 600 kWh.
+        Applied when monthly usage is above the AFA threshold (800 kWh until 31 December 2026).
         
         Enter the rate value (e.g., -0.0499 for rebate, 0.0891 for surcharge).
         Negative values mean a rebate/discount.
@@ -260,17 +261,18 @@ reset_tariff_rates:
     **Default values after reset:**
     
     📊 **AFA (Automatic Fuel Adjustment)**
-    - AFA Rate: -0.0499 MYR/kWh
-    - AFA Threshold: 600 kWh
+    - AFA Rate: TNB's rate of each month (0.0379 MYR/kWh in December 2026)
+    - AFA Threshold: TNB's limit (800 kWh until 31 December 2026). A value you set is cleared.
     
     ⚡ **Generation Rates (ToU)**
-    - Peak Tier 1: 0.2852 MYR/kWh (<1500 kWh)
-    - Off-Peak Tier 1: 0.2443 MYR/kWh (<1500 kWh)
-    - Peak Tier 2: 0.3852 MYR/kWh (≥1500 kWh)
-    - Off-Peak Tier 2: 0.3443 MYR/kWh (≥1500 kWh)
+    - Peak Tier 1: 0.2852 MYR/kWh (up to 1500 kWh)
+    - Off-Peak Tier 1: 0.2443 MYR/kWh (up to 1500 kWh)
+    - Peak Tier 2: 0.3852 MYR/kWh (above 1500 kWh)
+    - Off-Peak Tier 2: 0.3443 MYR/kWh (above 1500 kWh)
     
     🔌 **Generation Rate (Non-ToU)**
-    - Import: 0.2703 MYR/kWh
+    - Tier 1: 0.2703 MYR/kWh (up to 1500 kWh)
+    - Tier 2: 0.3703 MYR/kWh (above 1500 kWh)
     
     🏗️ **Shared Rates**
     - Capacity: 0.0455 MYR/kWh

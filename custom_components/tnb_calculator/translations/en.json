@@ -1,5 +1,9 @@
 {
   "issues": {
+    "threshold_unconfirmed": {
+      "title": "AFA threshold for 2027 is not confirmed.",
+      "description": "TNB's 800 kWh limit ends on 31 December 2026. A new limit has been decided but not announced, so 600 kWh is used for now. When TNB announces it, update *AFA Threshold* if it has not changed by itself."
+    },
     "pending_jump": {
       "title": "{meter} jumped by {kwh} kWh",
       "fix_flow": {

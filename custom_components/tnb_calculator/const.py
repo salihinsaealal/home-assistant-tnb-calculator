@@ -35,6 +35,9 @@ AUTO_FETCH_API_URL = "https://tnb.cikgusaleh.work/complete"
 AFA_AUTO_FETCH_API_URL = "https://tnb.cikgusaleh.work/afa/simple"
 AUTO_FETCH_ENABLED_KEY = "auto_fetch_enabled"
 
+# TNB's own file, read once a day for the AFA rates and the threshold
+TNB_RATES_URL = "https://www.mytnb.com.my/tariff/js/rates.js"
+
 # Webhook configuration
 WEBHOOK_ID = "tnb_calculator_tariff_webhook"
 

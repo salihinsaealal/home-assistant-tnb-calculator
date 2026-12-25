@@ -16,6 +16,7 @@ from typing import Any
 TARIFF_START = date(2025, 7, 1)
 MAX_AFA_RATE = 1.0  # RM/kWh, rebate or surcharge
 MAX_THRESHOLD_KWH = 5000
+MAX_LINE = 500  # characters; matching a line takes the square of its length
 
 
 @dataclass(frozen=True)
@@ -211,6 +212,8 @@ def _js_object(text: str, name: str, entry: str) -> list[re.Match[str]]:
     matches = []
     for line in blocks[0].splitlines():
         line = line.strip()
+        if len(line) > MAX_LINE:
+            raise ValueError(f"Line too long in {name}")
         if match := re.fullmatch(rf"{entry}\s*,?\s*(?://(?P<comment>.*))?", line):
             matches.append(match)
         # A comment about forecasts on its own line could cover the entries

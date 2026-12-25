@@ -1,6 +1,7 @@
 """Sensor platform for TNB Calculator integration."""
 import asyncio
 import copy
+import json
 import logging
 import math
 from collections.abc import Callable, Iterator
@@ -9,6 +10,7 @@ from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlsplit
 
+import aiohttp
 import voluptuous as vol
 
 from homeassistant.components.sensor import PLATFORM_SCHEMA, SensorEntity
@@ -20,14 +22,19 @@ from homeassistant.const import (
     UnitOfEnergy,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import (
     config_validation as cv,
     device_registry as dr,
     issue_registry as ir,
 )
 from homeassistant.helpers.entity import EntityCategory
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.aiohttp_client import (
+    async_create_clientsession,
+    async_get_clientsession,
+)
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import (
@@ -62,14 +69,19 @@ from .const import (
     AUTO_FETCH_API_URL,
     AFA_AUTO_FETCH_API_URL,
     AUTO_FETCH_ENABLED_KEY,
+    TNB_RATES_URL,
 )
 from .cycle import Cycle, from_450, new_cycle, next_cycle, with_day
 from .rates import (
     BUILT_IN,
+    MAX_THRESHOLD_KWH,
     Published,
     Threshold,
     UserThreshold,
     afa_for,
+    merge,
+    parse_complete,
+    parse_rates_js,
     threshold_for,
 )
 from .readings import (
@@ -95,6 +107,13 @@ STORAGE_VERSION = 1
 STORAGE_KEY = "tnb_calculator_monthly_data"
 
 HOLIDAY_RETRY_DELAY = timedelta(hours=1)
+RATE_RETRY_DELAY = timedelta(hours=1)  # of the weekly fetch
+
+# The daily check of TNB's rates
+RATE_CHECK_INTERVAL = timedelta(hours=1)  # does nothing until the last success is old
+RATE_CHECK_MAX_AGE = timedelta(hours=24)
+RATE_CHECK_TIMEOUT = 15  # seconds, for each of the two sources
+RATE_CHECK_MAX_BYTES = 100 * 1024  # TNB's file has 15 KB
 
 METERS = ("import", "export")
 USAGE_KEYS = ("total_kwh", "peak_kwh", "offpeak_kwh", "export_kwh")  # in a history entry
@@ -225,7 +244,8 @@ async def async_setup_entry(
     async_add_entities(sensors)
     
     # If auto-fetch was enabled before restart, re-fetch from API
-    if coordinator.auto_fetch_enabled:
+    # (unless the first update has just tried that)
+    if coordinator.auto_fetch_enabled and not coordinator.rate_fetch_waiting():
         _LOGGER.info("Auto-fetch was enabled - refreshing tariffs from API")
         await coordinator.async_toggle_auto_fetch(enabled=True)
 
@@ -315,6 +335,9 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._saved_data: Optional[Dict[str, Any]] = None  # what the file holds
         self._stopped = False  # the entry was unloaded
         self._holiday_fetch_failed_at: Optional[datetime] = None
+        self._rate_fetch_failed_at: Optional[datetime] = None  # the weekly one
+        # Why each source of TNB's rates was last not usable, by URL
+        self._rate_problems: Dict[str, str] = {}
 
     async def _load_monthly_data(self, force_reload: bool = False) -> None:
         """Load monthly data from storage."""
@@ -534,8 +557,12 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 self._meters[prefix] = meter
 
         self._closed = read("closed cycle", ext.get("closed"), closed_cycle, None)
+        # Merged, or old stored rates would hide newer built-in ones.
         self._published = read(
-            "published rates", ext.get("published"), Published.from_dict, BUILT_IN
+            "published rates",
+            ext.get("published"),
+            lambda data: merge(BUILT_IN, Published.from_dict(data)),
+            BUILT_IN,
         )
         self._published_at = read("published_at", ext.get("published_at"), timestamp, None)
         self._user_threshold = read(
@@ -663,7 +690,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                     except Exception:  # pragma: no cover - defensive
                         afa_should_refresh = True
 
-                if afa_should_refresh:
+                if afa_should_refresh and not self.rate_fetch_waiting():
                     # Priority: configured URL > last-used URL > hardcoded fallback
                     base_url = self._tariff_api_url or self._tariff_overrides.get("api_url")
                     if base_url:
@@ -684,7 +711,10 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                         "refreshing from %s (weekly interval)",
                         afa_api_url
                     )
-                    success = await self.async_fetch_afa_rate(api_url=afa_api_url)
+                    success = await self.async_fetch_afa_rate(
+                        api_url=afa_api_url, refresh=False
+                    )
+                    self._rate_fetch_failed_at = None if success else dt_util.now()
                     if not success:
                         _LOGGER.warning(
                             "Weekly AFA auto-fetch refresh failed - keeping existing AFA rate"
@@ -708,12 +738,15 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                     except Exception:  # pragma: no cover - defensive
                         should_refresh = True
 
-                if should_refresh:
+                if should_refresh and not self.rate_fetch_waiting():
                     _LOGGER.info(
                         "Auto-fetch is enabled and tariffs are stale or missing - "
                         "refreshing from API (weekly interval)"
                     )
-                    success = await self.async_toggle_auto_fetch(enabled=True)
+                    success = await self.async_toggle_auto_fetch(
+                        enabled=True, refresh=False
+                    )
+                    self._rate_fetch_failed_at = None if success else dt_util.now()
                     if not success:
                         _LOGGER.warning(
                             "Weekly auto-fetch refresh failed - keeping existing tariffs"
@@ -1277,6 +1310,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         
         Clears all overrides (AFA, tariffs, etc.) and reverts to:
         - AFA: TNB's rate of each month
+        - AFA threshold: TNB's, without the user's own value
         - ToU rates: 0.2852/0.2443/0.3852/0.3443
         - Non-ToU: 0.2703/0.3703
         - Capacity: 0.0455
@@ -1284,6 +1318,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         - Retailing: 10.00
         - ICT: hardcoded tiers
         """
+        self.bring_up_to_date()
         self._tariff_overrides = {
             "afa_rate": None,  # Will use the rate of each month
             "tariffs": None,   # Will use hardcoded values
@@ -1293,13 +1328,16 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             "api_url": None,
         }
         self._afa_url = None
+        self._user_threshold = None
         
         _LOGGER.info("All tariff rates reset to hardcoded defaults")
         
         await self._save_monthly_data()
         await self.async_refresh()
 
-    async def async_fetch_afa_rate(self, api_url: Optional[str] = None) -> bool:
+    async def async_fetch_afa_rate(
+        self, api_url: Optional[str] = None, refresh: bool = True
+    ) -> bool:
         """Fetch AFA rate from /afa/simple API endpoint.
         
         Expected API response format:
@@ -1312,6 +1350,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         
         Args:
             api_url: Override URL (uses configured URL if not provided)
+            refresh: False when called from an update, which cannot start another one
             
         Returns:
             True if fetch was successful, False otherwise
@@ -1361,7 +1400,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 self._tariff_overrides = overrides
                 self._afa_url = url
                 await self._save_monthly_data()
-                await self.async_refresh()
+                if refresh:
+                    await self.async_refresh()
                 return True
                 
         except asyncio.TimeoutError:
@@ -1371,7 +1411,9 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             _LOGGER.error("Failed to fetch AFA rate from API: %s", ex)
             return False
 
-    async def async_fetch_all_rates(self, api_url: Optional[str] = None) -> bool:
+    async def async_fetch_all_rates(
+        self, api_url: Optional[str] = None, refresh: bool = True
+    ) -> bool:
         """Fetch all tariff rates from /complete API endpoint.
         
         Expected API response format:
@@ -1403,6 +1445,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         
         Args:
             api_url: Override URL (uses configured URL with /complete path if not provided)
+            refresh: False when called from an update, which cannot start another one
             
         Returns:
             True if fetch was successful, False otherwise
@@ -1493,7 +1536,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 self._tariff_overrides = overrides
                 self._afa_url = url
                 await self._save_monthly_data()
-                await self.async_refresh()
+                if refresh:
+                    await self.async_refresh()
                 return True
                 
         except asyncio.TimeoutError:
@@ -1503,7 +1547,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             _LOGGER.error("Failed to fetch all rates from API: %s", ex)
             return False
 
-    async def async_toggle_auto_fetch(self, enabled: bool) -> bool:
+    async def async_toggle_auto_fetch(self, enabled: bool, refresh: bool = True) -> bool:
         """Toggle auto-fetch tariffs feature.
         
         When enabled: Fetches all rates from AUTO_FETCH_API_URL and uses API data.
@@ -1511,6 +1555,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         
         Args:
             enabled: True to enable auto-fetch (use API rates), False to disable (use hardcoded)
+            refresh: False when called from an update, which cannot start another one
             
         Returns:
             True if operation was successful, False otherwise
@@ -1520,7 +1565,9 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             _LOGGER.info("Auto-fetch enabled - fetching tariffs from %s", AUTO_FETCH_API_URL)
             self._auto_fetch_last_error = None
             
-            success = await self.async_fetch_all_rates(api_url=AUTO_FETCH_API_URL)
+            success = await self.async_fetch_all_rates(
+                api_url=AUTO_FETCH_API_URL, refresh=refresh
+            )
             
             if success:
                 self._auto_fetch_enabled = True
@@ -2058,7 +2105,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         }
 
     def _update_notices(self) -> None:
-        """Make the repair notices match the pending jumps."""
+        """Make the repair notices match the pending jumps and the threshold."""
         if self._stopped:
             return
         for meter in METERS:
@@ -2078,18 +2125,34 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 translation_placeholders=self.jump_placeholders(meter, pending),
             )
 
+        issue_id = f"threshold_unconfirmed_{self._entry_id}"
+        if self.current_threshold().confirmed:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+        else:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="threshold_unconfirmed",
+            )
+
     def stop(self) -> None:
         """End the work of this coordinator when its entry is unloaded.
 
         An update or service call that still runs saves nothing more, because
         the next coordinator may already use the file. The repair notices go,
-        because nothing could answer them.
+        because nothing could answer or update them.
         """
         self._stopped = True
         for meter in METERS:
             ir.async_delete_issue(
                 self.hass, DOMAIN, f"pending_jump_{self._entry_id}_{meter}"
             )
+        ir.async_delete_issue(
+            self.hass, DOMAIN, f"threshold_unconfirmed_{self._entry_id}"
+        )
 
     def _resolve_pending(self, meter: str, count: bool) -> bool:
         """Count or ignore a pending jump. Return False when there is none."""
@@ -2156,6 +2219,105 @@ class TNBDataCoordinator(DataUpdateCoordinator):
     def current_threshold(self) -> Threshold:
         """Return the threshold in force today."""
         return threshold_for(dt_util.now().date(), self._published, self._user_threshold)
+
+    async def async_set_afa_threshold(self, value: float) -> None:
+        """Use the user's threshold, from the first day of this month on."""
+        if not 0 < value <= MAX_THRESHOLD_KWH:
+            raise ServiceValidationError(
+                f"The AFA threshold must be above 0 and at most {MAX_THRESHOLD_KWH} kWh. "
+                "To return to the automatic value, use the reset_tariff_rates action."
+            )
+        self.bring_up_to_date()
+        self._user_threshold = UserThreshold(value, dt_util.now().date().replace(day=1))
+        _LOGGER.info("AFA threshold set to %g kWh", value)
+        await self._save_monthly_data()
+        await self.async_refresh()
+
+    def rate_fetch_waiting(self) -> bool:
+        """Whether the weekly fetch failed less than an hour ago."""
+        failed_at = self._rate_fetch_failed_at
+        return failed_at is not None and (
+            timedelta(0) <= dt_util.now() - failed_at < RATE_RETRY_DELAY
+        )
+
+    @callback
+    def start_rate_checks(self, entry: ConfigEntry) -> None:
+        """Check TNB's rates in the background, now and every hour, until the unload."""
+        @callback
+        def check(_now: Optional[datetime] = None) -> None:
+            entry.async_create_background_task(
+                self.hass, self.async_check_tnb_rates(), f"{DOMAIN} rate check"
+            )
+
+        entry.async_on_unload(
+            async_track_time_interval(
+                self.hass, check, RATE_CHECK_INTERVAL, cancel_on_shutdown=True
+            )
+        )
+        check()
+
+    async def async_check_tnb_rates(self) -> bool:
+        """Get TNB's AFA rates and threshold, at most once a day.
+
+        The default rate server is asked when TNB's file cannot be used. Return
+        False when neither helped; everything stored then stays as it is.
+        """
+        now = dt_util.now()
+        if self._published_at:
+            last = dt_util.as_utc(datetime.fromisoformat(self._published_at))
+            if timedelta(0) <= now - last < RATE_CHECK_MAX_AGE:
+                return True
+
+        for url, parse in (
+            (TNB_RATES_URL, parse_rates_js),
+            (AUTO_FETCH_API_URL, lambda text: parse_complete(json.loads(text))),
+        ):
+            published, problem = None, ""
+            try:
+                published = parse(await self._download(url))
+            except (aiohttp.ClientError, OSError, ValueError, RecursionError) as ex:
+                problem = str(ex) or type(ex).__name__  # OSError includes a timeout
+            if self._stopped:
+                return False
+            if published is None:
+                if self._rate_problems.get(url) != problem:
+                    self._rate_problems[url] = problem
+                    _LOGGER.warning("Cannot use the TNB rates from %s: %s", url, problem)
+                continue
+
+            self._rate_problems.pop(url, None)
+            merged = merge(self._published, published)
+            changed = merged != self._published
+            self._published = merged
+            self._published_at = now.isoformat()
+            await self._save_monthly_data()
+            if changed:
+                _LOGGER.info("New TNB rates or threshold dates from %s", url)
+                await self.async_refresh()
+            return True
+        return False
+
+    async def _download(self, url: str) -> str:
+        """Return a small text file. Nothing about the user or their system is sent."""
+        # Its own session: the shared one could hold cookies of a TNB account.
+        session = async_create_clientsession(
+            self.hass, auto_cleanup=False, cookie_jar=aiohttp.DummyCookieJar()
+        )
+        try:
+            async with (
+                asyncio.timeout(RATE_CHECK_TIMEOUT),
+                session.get(url, headers={"User-Agent": "tnb-calculator"}) as response,
+            ):
+                if response.status != 200:
+                    raise ValueError(f"HTTP status {response.status}")
+                body = bytearray()
+                async for chunk in response.content.iter_chunked(8192):
+                    body += chunk
+                    if len(body) > RATE_CHECK_MAX_BYTES:
+                        raise ValueError(f"larger than {RATE_CHECK_MAX_BYTES} bytes")
+                return body.decode()
+        finally:
+            session.detach()
 
     def _rates(self) -> Rates:
         """Return the stored tariffs, with the default for whatever they lack.

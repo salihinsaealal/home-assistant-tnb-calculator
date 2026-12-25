@@ -17,7 +17,7 @@ from .const import (
     TARIFF_SOURCE_DEFAULT,
     AUTO_FETCH_API_URL,
 )
-from .rates import BUILT_IN, afa_for
+from .rates import afa_for
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -109,9 +109,8 @@ class TNBAutoFetchSwitch(CoordinatorEntity, SwitchEntity):
             attrs["effective_date"] = self.coordinator._tariff_overrides.get("effective_date")
             
             # Show current rates from API
-            afa = self.coordinator._tariff_overrides.get("afa_rate")
-            if afa is not None:
-                attrs["afa_rate_myr"] = afa
+            # The rate bills use, which is TNB's own and not the server's copy
+            attrs["afa_rate_myr"] = self.coordinator.rule_for(dt_util.now().date()).afa_rate
             
             tariffs = self.coordinator._tariff_overrides.get("tariffs")
             if tariffs:
@@ -122,7 +121,9 @@ class TNBAutoFetchSwitch(CoordinatorEntity, SwitchEntity):
         else:
             # Show info when disabled
             attrs["info"] = "Using hardcoded default rates"
-            attrs["default_afa_rate"] = afa_for(dt_util.now().date(), BUILT_IN)
+            attrs["default_afa_rate"] = afa_for(
+                dt_util.now().date(), self.coordinator._published
+            )
             attrs["default_capacity_rate"] = 0.0455
             attrs["default_network_rate"] = 0.1285
             attrs["default_retailing_charge"] = DEFAULT_RETAILING_CHARGE
