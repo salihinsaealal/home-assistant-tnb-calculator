@@ -33,28 +33,30 @@ class Published:
     """What TNB has published."""
 
     afa: dict[str, float]  # "YYYY-MM" -> RM/kWh, confirmed only
-    protection: Protection
+    protection: Protection  # the newest period
+    past: tuple[Protection, ...] = ()  # replaced by later ones, oldest first
 
     def to_dict(self) -> dict[str, Any]:
         """Return the JSON form used in storage."""
         data = asdict(self)
-        data["protection"]["start"] = self.protection.start.isoformat()
-        data["protection"]["end"] = self.protection.end.isoformat()
+        data["past"] = list(data["past"])
+        for period in (data["protection"], *data["past"]):
+            period["start"] = period["start"].isoformat()
+            period["end"] = period["end"].isoformat()
         return data
 
     @classmethod
     def from_dict(cls, data: Any) -> Published:
         """Read the JSON form."""
-        protection = _field(data, "protection")
         afa = _mapping(_field(data, "afa"))
+        past = data.get("past", [])  # absent from data saved without it
+        if not isinstance(past, list):
+            raise ValueError("past is not a list")
+        keys = ("base", "expanded", "start", "end")
         return _published(
             {month: _afa_rate(rate) for month, rate in afa.items()},
-            _protection(
-                *(
-                    _field(protection, key)
-                    for key in ("base", "expanded", "start", "end")
-                )
-            ),
+            _protection(_field(data, "protection"), keys),
+            tuple(_protection(period, keys) for period in past),
         )
 
 
@@ -161,7 +163,9 @@ def _date(value: Any) -> date:
     return date.fromisoformat(value)  # ValueError for a day that does not exist
 
 
-def _protection(base: Any, expanded: Any, start: Any, end: Any) -> Protection:
+def _protection(data: Any, keys: tuple[str, str, str, str]) -> Protection:
+    """Read a period; `keys` name its base, expanded, start and end."""
+    base, expanded, start, end = (_field(data, key) for key in keys)
     protection = Protection(
         _threshold(base), _threshold(expanded), _date(start), _date(end)
     )
@@ -170,13 +174,25 @@ def _protection(base: Any, expanded: Any, start: Any, end: Any) -> Protection:
     return protection
 
 
-def _published(afa: dict[str, float], protection: Protection) -> Published:
+def _published(
+    afa: dict[str, float],
+    protection: Protection,
+    past: tuple[Protection, ...] = (),
+) -> Published:
     if not afa:
         raise ValueError("No confirmed AFA rates")
     for month in afa:
         if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
             raise ValueError(f"Not a YYYY-MM month: {month!r:.50}")
-    return Published(afa, protection)
+    return Published(afa, protection, past)
+
+
+def _check_order(confirmed: dict[str, float], unconfirmed: set[str]) -> None:
+    """TNB confirms months in order; anything else means a marker is wrong."""
+    if confirmed and unconfirmed and max(confirmed) >= min(unconfirmed):
+        raise ValueError(
+            f"{max(confirmed)} is confirmed but {min(unconfirmed)} is not"
+        )
 
 
 def _js_object(text: str, name: str, entry: str) -> list[re.Match[str]]:
@@ -205,21 +221,27 @@ def _js_object(text: str, name: str, entry: str) -> list[re.Match[str]]:
 
 
 def parse_rates_js(text: str) -> Published:
-    """Read TNB's rates.js, without the rates it marks as forecasts."""
+    """Read the confirmed rates and the protection period from TNB's rates.js.
+
+    A rate is confirmed when its comment is empty or "update-monthly". Any other
+    comment, such as "forecast", leaves it out.
+    """
     afa: dict[str, float] = {}
-    months = set()
+    unconfirmed: set[str] = set()
     for match in _js_object(
         text,
         "FUEL_BY_MONTH",
         r'"(?P<month>\d{4}-\d\d)"\s*:\s*(?P<rate>[+-]?\d+(?:\.\d+)?)',
     ):
         month = match["month"]
-        if month in months:
+        if month in afa or month in unconfirmed:
             raise ValueError(f"Two rates for {month}")
-        months.add(month)
         rate = _afa_rate(float(match["rate"]))
-        if "forecast" not in (match["comment"] or "").lower():
+        if (match["comment"] or "").strip().lower() in ("", "update-monthly"):
             afa[month] = rate
+        else:
+            unconfirmed.add(month)
+    _check_order(afa, unconfirmed)
 
     values: dict[str, str] = {}
     for match in _js_object(
@@ -234,11 +256,14 @@ def parse_rates_js(text: str) -> Published:
     if set(values) != set(keys):
         raise ValueError(f"Unexpected DOMESTIC_PROTECTION keys: {sorted(values)}")
     base, expanded, start, end = (values[key] for key in keys)
-    return _published(
-        afa,
+    period = {
         # int() raises ValueError for a quoted threshold.
-        _protection(int(base), int(expanded), start.strip('"'), end.strip('"')),
-    )
+        "BASE_THRESHOLD": int(base),
+        "EXPANDED_THRESHOLD": int(expanded),
+        "START_DATE": start.strip('"'),
+        "END_DATE": end.strip('"'),
+    }
+    return _published(afa, _protection(period, keys))
 
 
 def parse_complete(payload: Any) -> Published:
@@ -253,6 +278,7 @@ def parse_complete(payload: Any) -> Published:
         raise ValueError("all_rates is not a list")
 
     afa: dict[str, float] = {}
+    unconfirmed: set[str] = set()
     for row in rows:
         year = _integer(_field(row, "year"), 2000, 9999)
         month = _integer(_field(row, "start_month"), 1, 12)
@@ -260,32 +286,42 @@ def parse_complete(payload: Any) -> Published:
         forecast = _field(row, "forecast")
         if not isinstance(forecast, bool):
             raise ValueError("forecast is not true or false")
-        if forecast:
-            continue
         key = f"{year}-{month:02d}"
-        if afa.setdefault(key, rate) != rate:
+        if forecast:
+            unconfirmed.add(key)
+        elif afa.setdefault(key, rate) != rate:
             raise ValueError(f"Two rates for {key}")
 
-    protection = _field(_field(payload, "tariffs"), "protection")
+    _check_order(afa, unconfirmed)
+
     return _published(
         afa,
         _protection(
-            *(
-                _field(protection, key)
-                for key in (
-                    "base_threshold_kwh",
-                    "expanded_threshold_kwh",
-                    "expanded_start",
-                    "expanded_end",
-                )
-            )
+            _field(_field(payload, "tariffs"), "protection"),
+            (
+                "base_threshold_kwh",
+                "expanded_threshold_kwh",
+                "expanded_start",
+                "expanded_end",
+            ),
         ),
     )
 
 
 def merge(older: Published, newer: Published) -> Published:
-    """Combine two publications; the newer one wins where both speak."""
-    return Published({**older.afa, **newer.afa}, newer.protection)
+    """Combine two publications; the newer one wins where both speak.
+
+    A protection period that starts later than the older one does not replace
+    it: the older one still decides the days before.
+    """
+    past = older.past
+    if newer.protection.start > older.protection.start:
+        past += (older.protection,)
+    # Each period once, oldest first; of two with one start the newer one is last.
+    past = tuple(
+        sorted(dict.fromkeys(past + newer.past), key=lambda period: period.start)
+    )
+    return Published({**older.afa, **newer.afa}, newer.protection, past)
 
 
 def afa_for(day: date, published: Published) -> float:
@@ -304,8 +340,20 @@ def _value_on(day: date, protection: Protection) -> float:
 def threshold_for(
     day: date, published: Published, user: UserThreshold | None
 ) -> Threshold:
-    """Return the threshold of a day."""
-    protection, built_in = published.protection, BUILT_IN.protection
+    """Return the threshold of a day.
+
+    The newest protection period decides every day from its start. Earlier days
+    are decided by the period before it, and so on back to the built-in one.
+    """
+    built_in = BUILT_IN.protection
+    protection = next(
+        (
+            period
+            for period in (published.protection, *reversed(published.past))
+            if day >= period.start
+        ),
+        built_in,
+    )
     automatic = _value_on(day, protection)
     if user is not None and day >= user.applies_from:
         return Threshold(user.value, "manual", True, user.applies_from, automatic)
@@ -315,6 +363,7 @@ def threshold_for(
         or protection.base != built_in.base
         or automatic != _value_on(day, built_in)
     )
+    confirmed = from_tnb or day <= built_in.end or day < published.protection.start
     if day > protection.end:
         applies_from = protection.end + timedelta(days=1)
     elif day >= protection.start:
@@ -324,7 +373,7 @@ def threshold_for(
     return Threshold(
         automatic,
         "tnb" if from_tnb else "built_in",
-        from_tnb or day <= built_in.end,
+        confirmed,
         applies_from,
         automatic,
     )
