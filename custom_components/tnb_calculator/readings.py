@@ -395,6 +395,8 @@ def _climbs_back_at_once(
         # every day does.
         and reset.counted < climb / 2
         and state.last < lowest - NOISE_KWH <= reading
+        # A small step past the old level is normal usage too.
+        and reading - state.last >= climb / 2
     )
 
 
