@@ -65,7 +65,7 @@ class Published:
 class UserThreshold:
     """A threshold the user set, in force from `applies_from`."""
 
-    value: float
+    value: float  # kWh; 0 means that the charges apply to any usage
     applies_from: date  # first of a month
 
     def to_dict(self) -> dict[str, Any]:
@@ -75,7 +75,7 @@ class UserThreshold:
     @classmethod
     def from_dict(cls, data: Any) -> UserThreshold:
         """Read the JSON form."""
-        value = _threshold(_field(data, "value"))
+        value = _number(_field(data, "value"), 0, MAX_THRESHOLD_KWH)
         applies_from = _date(_field(data, "applies_from"))
         if applies_from.day != 1:
             raise ValueError(f"Not the first of a month: {applies_from}")
@@ -311,12 +311,25 @@ def parse_complete(payload: Any) -> Published:
     )
 
 
-def merge(older: Published, newer: Published) -> Published:
+def merge(
+    older: Published, newer: Published, keep_later_period: bool = False
+) -> Published:
     """Combine two publications; the newer one wins where both speak.
 
     A protection period that starts later than the older one does not replace
     it: the older one still decides the days before.
+
+    With keep_later_period, `newer` may be an out-of-date copy: if its period
+    starts before the older one's, only periods not known yet are taken from it.
     """
+    if keep_later_period and newer.protection.start < older.protection.start:
+        known = {period.start for period in (older.protection, *older.past)}
+        missing = tuple(
+            period
+            for period in (*newer.past, newer.protection)
+            if period.start not in known
+        )
+        newer = Published(newer.afa, older.protection, older.past + missing)
     past = older.past
     if newer.protection.start > older.protection.start:
         past += (older.protection,)

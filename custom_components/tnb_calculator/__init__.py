@@ -8,11 +8,11 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.components.webhook import async_register, async_unregister
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
-from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import config_validation as cv, issue_registry as ir
 import voluptuous as vol
 
 from .const import DOMAIN, WEBHOOK_ID
-from .sensor import TNBDataCoordinator
+from .sensor import TNBDataCoordinator, threshold_issue_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -496,6 +496,11 @@ async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Reload config entry when options change."""
     _LOGGER.info("Reloading TNB Calculator integration due to options change")
     await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove the notice that an unload leaves behind when the user dismissed it."""
+    ir.async_delete_issue(hass, DOMAIN, threshold_issue_id(entry.entry_id))
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

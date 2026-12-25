@@ -151,6 +151,11 @@ def _is_usage(entry: Any) -> bool:
     )
 
 
+def threshold_issue_id(entry_id: Optional[str]) -> str:
+    """Return the ID of the notice that the threshold is not confirmed."""
+    return f"threshold_unconfirmed_{entry_id}"
+
+
 def _check_tariffs(tariffs: Any) -> None:
     """Raise ValueError unless the cost calculation can use these tariffs.
 
@@ -561,7 +566,9 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._published = read(
             "published rates",
             ext.get("published"),
-            lambda data: merge(BUILT_IN, Published.from_dict(data)),
+            lambda data: merge(
+                BUILT_IN, Published.from_dict(data), keep_later_period=True
+            ),
             BUILT_IN,
         )
         self._published_at = read("published_at", ext.get("published_at"), timestamp, None)
@@ -911,7 +918,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             
             # Tier status (energy costs more above tier_kwh, normally 1500)
             tier_kwh = self._rates().tier_kwh
-            if monthly_import <= threshold:
+            if threshold and monthly_import <= threshold:
                 tier_status = f"Below {threshold:g} kWh"
             elif monthly_import <= tier_kwh:
                 tier_status = f"{threshold:g}-{tier_kwh:g} kWh"
@@ -2125,7 +2132,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 translation_placeholders=self.jump_placeholders(meter, pending),
             )
 
-        issue_id = f"threshold_unconfirmed_{self._entry_id}"
+        issue_id = threshold_issue_id(self._entry_id)
         if self.current_threshold().confirmed:
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
         else:
@@ -2143,16 +2150,18 @@ class TNBDataCoordinator(DataUpdateCoordinator):
 
         An update or service call that still runs saves nothing more, because
         the next coordinator may already use the file. The repair notices go,
-        because nothing could answer or update them.
+        because nothing could answer or update them. One that the user dismissed
+        is hidden already, and stays so that a reload does not show it again.
         """
         self._stopped = True
         for meter in METERS:
             ir.async_delete_issue(
                 self.hass, DOMAIN, f"pending_jump_{self._entry_id}_{meter}"
             )
-        ir.async_delete_issue(
-            self.hass, DOMAIN, f"threshold_unconfirmed_{self._entry_id}"
-        )
+        issue_id = threshold_issue_id(self._entry_id)
+        issue = ir.async_get(self.hass).async_get_issue(DOMAIN, issue_id)
+        if issue is not None and issue.dismissed_version is None:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
 
     def _resolve_pending(self, meter: str, count: bool) -> bool:
         """Count or ignore a pending jump. Return False when there is none."""
@@ -2221,11 +2230,13 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         return threshold_for(dt_util.now().date(), self._published, self._user_threshold)
 
     async def async_set_afa_threshold(self, value: float) -> None:
-        """Use the user's threshold, from the first day of this month on."""
-        if not 0 < value <= MAX_THRESHOLD_KWH:
+        """Use the user's threshold, from the first day of this month on.
+
+        With 0, AFA, the retail charge and service tax apply to any usage.
+        """
+        if not 0 <= value <= MAX_THRESHOLD_KWH:
             raise ServiceValidationError(
-                f"The AFA threshold must be above 0 and at most {MAX_THRESHOLD_KWH} kWh. "
-                "To return to the automatic value, use the reset_tariff_rates action."
+                f"The AFA threshold must be from 0 to {MAX_THRESHOLD_KWH} kWh"
             )
         self.bring_up_to_date()
         self._user_threshold = UserThreshold(value, dt_util.now().date().replace(day=1))
@@ -2259,7 +2270,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
     async def async_check_tnb_rates(self) -> bool:
         """Get TNB's AFA rates and threshold, at most once a day.
 
-        The default rate server is asked when TNB's file cannot be used. Return
+        The default rate server is asked when TNB's file cannot be used. Its copy
+        can be out of date, so only TNB's file can take a later period back. Return
         False when neither helped; everything stored then stays as it is.
         """
         now = dt_util.now()
@@ -2268,9 +2280,9 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             if timedelta(0) <= now - last < RATE_CHECK_MAX_AGE:
                 return True
 
-        for url, parse in (
-            (TNB_RATES_URL, parse_rates_js),
-            (AUTO_FETCH_API_URL, lambda text: parse_complete(json.loads(text))),
+        for url, parse, is_copy in (
+            (TNB_RATES_URL, parse_rates_js, False),
+            (AUTO_FETCH_API_URL, lambda text: parse_complete(json.loads(text)), True),
         ):
             published, problem = None, ""
             try:
@@ -2286,7 +2298,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 continue
 
             self._rate_problems.pop(url, None)
-            merged = merge(self._published, published)
+            merged = merge(self._published, published, keep_later_period=is_copy)
             changed = merged != self._published
             self._published = merged
             self._published_at = now.isoformat()
