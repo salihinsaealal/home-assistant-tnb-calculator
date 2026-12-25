@@ -241,14 +241,13 @@ def parse_rates_js(text: str) -> Published:
     )
 
 
-def parse_complete(payload: Any, today: date | None = None) -> Published:
+def parse_complete(payload: Any) -> Published:
     """Read the reply of the rate server's /complete.
 
-    Servers before 3.1.1 do not flag forecasts and send no protection period.
-    From those only months up to today's are accepted, and the built-in period
-    is used.
+    The reply must say which rates are forecasts and carry the protection
+    period. Servers before 3.1.1 send neither, so their replies are rejected:
+    nothing in them shows what TNB has confirmed.
     """
-    today = today or date.today()
     rows = _field(payload, "all_rates")
     if not isinstance(rows, list):
         raise ValueError("all_rates is not a list")
@@ -258,24 +257,21 @@ def parse_complete(payload: Any, today: date | None = None) -> Published:
         year = _integer(_field(row, "year"), 2000, 9999)
         month = _integer(_field(row, "start_month"), 1, 12)
         rate = _afa_rate(_field(row, "rate_rm"))
-        if "forecast" in row:
-            forecast = row["forecast"]
-            if not isinstance(forecast, bool):
-                raise ValueError("forecast is not true or false")
-        else:
-            forecast = (year, month) > (today.year, today.month)
+        forecast = _field(row, "forecast")
+        if not isinstance(forecast, bool):
+            raise ValueError("forecast is not true or false")
         if forecast:
             continue
         key = f"{year}-{month:02d}"
         if afa.setdefault(key, rate) != rate:
             raise ValueError(f"Two rates for {key}")
 
-    protection = BUILT_IN.protection
-    tariffs = _mapping(payload.get("tariffs", {}))
-    if "protection" in tariffs:
-        protection = _protection(
+    protection = _field(_field(payload, "tariffs"), "protection")
+    return _published(
+        afa,
+        _protection(
             *(
-                _field(tariffs["protection"], key)
+                _field(protection, key)
                 for key in (
                     "base_threshold_kwh",
                     "expanded_threshold_kwh",
@@ -283,8 +279,8 @@ def parse_complete(payload: Any, today: date | None = None) -> Published:
                     "expanded_end",
                 )
             )
-        )
-    return _published(afa, protection)
+        ),
+    )
 
 
 def merge(older: Published, newer: Published) -> Published:
