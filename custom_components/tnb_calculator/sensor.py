@@ -279,6 +279,9 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._published_at: Optional[str] = None
         self._user_threshold: Optional[UserThreshold] = None
         self._moved_at: Optional[str] = None
+        # Where an API rate was fetched from. "api_url" cannot tell: it is also
+        # the text box for the URL to use next.
+        self._afa_url: Optional[str] = None
 
         self._saved_data: Optional[Dict[str, Any]] = None  # what the file holds
         self._holiday_fetch_failed_at: Optional[datetime] = None
@@ -464,6 +467,11 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             datetime.fromisoformat(data)
             return data
 
+        def text(data: Any) -> str:
+            if not isinstance(data, str):
+                raise ValueError(f"expected text, got {type(data).__name__}")
+            return data
+
         cycle = read("cycle", ext.get("cycle"), Cycle.from_dict, None)
         if cycle is None:
             cycle = read(
@@ -490,6 +498,11 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             "threshold", ext.get("user_threshold"), UserThreshold.from_dict, None
         )
         self._moved_at = read("moved_at", ext.get("moved_at"), timestamp, None)
+
+        afa_url = ext.get("afa_url")
+        if "afa_url" not in ext and self._tariff_overrides.get("source") == TARIFF_SOURCE_API:
+            afa_url = self._tariff_overrides.get("api_url")
+        self._afa_url = read("AFA rate URL", afa_url, text, None)
 
     def _storage_data(self) -> Dict[str, Any]:
         """Return a copy of everything that is stored.
@@ -522,6 +535,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                     self._user_threshold.to_dict() if self._user_threshold else None
                 ),
                 "moved_at": self._moved_at,
+                "afa_url": self._afa_url,
             },
         })
 
@@ -746,7 +760,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             self._state["timestamp"] = now
 
             # Get monthly totals
-            monthly_import = self._monthly_data["import_total"]
+            monthly_import = self._round_usage(self._monthly_data["import_total"])
             monthly_export = self._monthly_data["export_total"]
             monthly_peak = self._monthly_data["import_peak"]
             monthly_offpeak = self._monthly_data["import_offpeak"]
@@ -880,13 +894,14 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             threshold = self.current_threshold().value
             result["high_usage_alert"] = "on" if monthly_import >= threshold - 50 else "off"
             
-            # Tier status (energy costs more above 1500 kWh)
+            # Tier status (energy costs more above tier_kwh, normally 1500)
+            tier_kwh = self._rates().tier_kwh
             if monthly_import <= threshold:
                 tier_status = f"Below {threshold:g} kWh"
-            elif monthly_import <= 1500:
-                tier_status = f"{threshold:g}-1500 kWh"
+            elif monthly_import <= tier_kwh:
+                tier_status = f"{threshold:g}-{tier_kwh:g} kWh"
             else:
-                tier_status = f"Above {max(threshold, 1500):g} kWh"
+                tier_status = f"Above {max(threshold, tier_kwh):g} kWh"
             result["tier_status"] = tier_status
             
             # Configuration scenario sensor
@@ -1317,6 +1332,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             
             self._tariff_overrides["afa_rate"] = afa_rate
             self._tariff_overrides["source"] = TARIFF_SOURCE_MANUAL
+            self._afa_url = None
             self._tariff_overrides["last_updated"] = dt_util.now().isoformat()
             
             _LOGGER.info(
@@ -1348,6 +1364,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             "effective_date": None,
             "api_url": None,
         }
+        self._afa_url = None
         
         _LOGGER.info("All tariff rates reset to hardcoded defaults")
         
@@ -1414,6 +1431,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 )
                 
                 self._tariff_overrides = overrides
+                self._afa_url = url
                 await self._save_monthly_data()
                 await self.async_refresh()
                 return True
@@ -1545,6 +1563,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                     )
                 
                 self._tariff_overrides = overrides
+                self._afa_url = url
                 await self._save_monthly_data()
                 await self.async_refresh()
                 return True
@@ -1605,6 +1624,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 "effective_date": None,
                 "api_url": None,
             }
+            self._afa_url = None
             
             _LOGGER.info(
                 "All tariff rates reset to hardcoded defaults (AFA: %.4f MYR/kWh)",
@@ -1660,6 +1680,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         # Update tariff overrides
         self._tariff_overrides["afa_rate"] = afa_rate
         self._tariff_overrides["source"] = TARIFF_SOURCE_WEBHOOK
+        self._afa_url = None
         self._tariff_overrides["last_updated"] = dt_util.now().isoformat()
         
         if "effective_date" in data:
@@ -2066,7 +2087,10 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         if not _is_number(rate):
             return None
         if self._tariff_overrides.get("source") == TARIFF_SOURCE_API:
-            host = urlsplit(self._tariff_overrides.get("api_url") or "").hostname
+            try:
+                host = urlsplit(self._afa_url or "").hostname
+            except ValueError:  # not a URL
+                return None
             if host in (None, urlsplit(AUTO_FETCH_API_URL).hostname):
                 return None
         return rate
@@ -2255,6 +2279,13 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         """Round currency to 2 decimal places."""
         return round(value, 2)
 
+    def _round_usage(self, value: float) -> float:
+        """Round imported kWh before comparing it with a threshold.
+
+        A sum of floats can end up a hair above it, like 800.0000000001.
+        """
+        return round(value, 6)
+
     def _round_energy(self, value: float) -> float:
         """Round energy to 3 decimal places."""
         return round(value, 3)
@@ -2418,8 +2449,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         as_of: Optional[date] = None,
     ) -> Dict[str, Any]:
         """Calculate the ToU bill of a cycle's usage up to the bill date."""
-        # The sum of two floats can end up a hair above the threshold.
-        import_total = round(import_peak + import_offpeak, 6)
+        import_total = self._round_usage(import_peak + import_offpeak)
         bill, rates, afa_rate = self._calculate_costs(
             import_total, export_total, import_peak, cycle, as_of
         )
@@ -2469,7 +2499,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         as_of: Optional[date] = None,
     ) -> Dict[str, Any]:
         """Calculate the general tariff bill of a cycle's usage up to the bill date."""
-        import_kwh = round(import_kwh, 6)
+        import_kwh = self._round_usage(import_kwh)
         bill, rates, _ = self._calculate_costs(import_kwh, export_kwh, None, cycle, as_of)
         
         return {
@@ -2770,7 +2800,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         stay_put_from = threshold - 50  # Z2-B: only use stay_put zone when >= this
         
         # Get current month data
-        current_import = self._monthly_data.get("import_total", 0.0)
+        current_import = self._round_usage(self._monthly_data.get("import_total", 0.0))
         export_total = self._monthly_data.get("export_total", 0.0)
         
         # Get costs at current import (both models)
