@@ -1,12 +1,12 @@
 """Sensor platform for TNB Calculator integration."""
 import asyncio
-import calendar
 import copy
 import logging
 import math
 from collections.abc import Callable
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, Optional, Tuple, Union
+from urllib.parse import urlsplit
 
 import voluptuous as vol
 
@@ -50,9 +50,6 @@ from .const import (
     MAX_CONSECUTIVE_REJECTIONS,
     SPIKE_MIN_ELAPSED_MINUTES,
     # Tariff constants
-    DEFAULT_AFA_RATE,
-    DEFAULT_AFA_THRESHOLD,
-    DEFAULT_RETAILING_CHARGE,
     TARIFF_SOURCE_DEFAULT,
     TARIFF_SOURCE_MANUAL,
     TARIFF_SOURCE_API,
@@ -65,8 +62,16 @@ from .const import (
     AUTO_FETCH_ENABLED_KEY,
 )
 from .cycle import Cycle, from_450, new_cycle, next_cycle, with_day
-from .rates import BUILT_IN, Published, UserThreshold
+from .rates import (
+    BUILT_IN,
+    Published,
+    Threshold,
+    UserThreshold,
+    afa_for,
+    threshold_for,
+)
 from .readings import MeterState, migrate
+from .tariff import Bill, MonthRule, Rates, calculate_bill
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -256,7 +261,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         
         # Tariff overrides (loaded from storage, can be set via service)
         self._tariff_overrides: Dict[str, Any] = {
-            "afa_rate": None,           # None = use DEFAULT_AFA_RATE
+            "afa_rate": None,           # None = the rate of each month
             "source": TARIFF_SOURCE_DEFAULT,
             "last_updated": None,
         }
@@ -871,17 +876,17 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             result["peak_period"] = "on" if self._is_peak_period(now, is_holiday) else "off"
             result["holiday_today"] = "on" if is_holiday else "off"
             
-            # High usage alert (approaching 600 kWh tier)
-            usage_threshold = 550  # Alert at 550 kWh (50 kWh before tier change)
-            result["high_usage_alert"] = "on" if monthly_import >= usage_threshold else "off"
+            # High usage alert: from 50 kWh below the threshold
+            threshold = self.current_threshold().value
+            result["high_usage_alert"] = "on" if monthly_import >= threshold - 50 else "off"
             
-            # Tier status
-            if monthly_import < 600:
-                tier_status = "Below 600 kWh"
-            elif monthly_import < 1500:
-                tier_status = "600-1500 kWh"
+            # Tier status (energy costs more above 1500 kWh)
+            if monthly_import <= threshold:
+                tier_status = f"Below {threshold:g} kWh"
+            elif monthly_import <= 1500:
+                tier_status = f"{threshold:g}-1500 kWh"
             else:
-                tier_status = "Above 1500 kWh"
+                tier_status = f"Above {max(threshold, 1500):g} kWh"
             result["tier_status"] = tier_status
             
             # Configuration scenario sensor
@@ -1324,19 +1329,19 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             await self.async_refresh()
 
     async def async_reset_tariff_rates(self) -> None:
-        """Reset ALL tariff rates to hardcoded defaults.
+        """Reset ALL tariff rates to the defaults.
         
         Clears all overrides (AFA, tariffs, etc.) and reverts to:
-        - AFA: -0.0499 MYR/kWh (DEFAULT_AFA_RATE)
+        - AFA: TNB's rate of each month
         - ToU rates: 0.2852/0.2443/0.3852/0.3443
-        - Non-ToU: 0.2703
+        - Non-ToU: 0.2703/0.3703
         - Capacity: 0.0455
         - Network: 0.1285
         - Retailing: 10.00
         - ICT: hardcoded tiers
         """
         self._tariff_overrides = {
-            "afa_rate": None,  # Will use DEFAULT_AFA_RATE
+            "afa_rate": None,  # Will use the rate of each month
             "tariffs": None,   # Will use hardcoded values
             "source": TARIFF_SOURCE_DEFAULT,
             "last_updated": dt_util.now().isoformat(),
@@ -1593,7 +1598,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             
             # Reset ALL tariff overrides (including AFA)
             self._tariff_overrides = {
-                "afa_rate": None,       # Will use DEFAULT_AFA_RATE
+                "afa_rate": None,       # Will use the rate of each month
                 "tariffs": None,        # Will use hardcoded values
                 "source": TARIFF_SOURCE_DEFAULT,
                 "last_updated": dt_util.now().isoformat(),
@@ -1603,7 +1608,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             
             _LOGGER.info(
                 "All tariff rates reset to hardcoded defaults (AFA: %.4f MYR/kWh)",
-                DEFAULT_AFA_RATE
+                self.rule_for(dt_util.now().date()).afa_rate
             )
             
             await self._save_monthly_data()
@@ -1711,22 +1716,6 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         except (ValueError, TypeError):
             return False
 
-    def _get_tariff_rate(self, key: str, default: float) -> float:
-        """Get tariff rate from overrides or return default.
-        
-        This abstraction allows future sources (API, webhook) to update rates
-        while keeping calculation code unchanged.
-        
-        Args:
-            key: The tariff key (e.g., "afa_rate")
-            default: Default value if no override is set
-            
-        Returns:
-            The overridden value or default
-        """
-        value = self._tariff_overrides.get(key)
-        return value if value is not None else default
-
     def _meter_entities(self) -> Dict[str, str]:
         """Return the configured source sensors by meter."""
         entities = {"import": self._import_entity, "export": self._export_entity}
@@ -1772,10 +1761,14 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             
             current_month_nem_excess = 0.0
             if self._tou_enabled:
-                tou_result = self._calculate_tou_costs(monthly_peak, monthly_offpeak, monthly_export)
+                tou_result = self._calculate_tou_costs(
+                    monthly_peak, monthly_offpeak, monthly_export, as_of=self._cycle.end
+                )
                 current_month_nem_excess = tou_result.get("nem_excess_kwh", 0.0)
             else:
-                non_tou_result = self._calculate_non_tou_costs(monthly_import, monthly_export)
+                non_tou_result = self._calculate_non_tou_costs(
+                    monthly_import, monthly_export, as_of=self._cycle.end
+                )
                 current_month_nem_excess = non_tou_result.get("nem_excess_kwh", 0.0)
             
             # Roll current month's excess into persistent NEM balance
@@ -2060,98 +2053,82 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             _LOGGER.info("accept_spike_reading: no blocked readings found, nothing to accept.")
 
     # =========================================================================
-    # TARIFF RATE HELPERS - Read from stored tariffs with hardcoded fallbacks
+    # RATES AND THRESHOLD
     # =========================================================================
 
-    def _get_stored_tariffs(self) -> Dict[str, Any]:
-        """Get stored tariffs from API, or empty dict if not available."""
-        return self._tariff_overrides.get("tariffs") or {}
+    def _afa_override(self) -> Optional[float]:
+        """Return the AFA rate that wins over TNB's, if there is one.
 
-    def _get_tou_generation_rates(self, import_total: float) -> Tuple[float, float]:
-        """Get ToU generation rates (peak, offpeak) based on import threshold.
-        
-        Returns (peak_rate, offpeak_rate) in MYR/kWh.
-        Uses stored tariffs if available, otherwise hardcoded defaults.
+        That is a rate set by service or webhook, or one from the user's own
+        server. The default server only repeats what TNB publishes.
         """
-        tariffs = self._get_stored_tariffs()
-        tou = tariffs.get("tou", {})
-        
-        # Determine tier based on threshold (default 1500 kWh)
-        threshold = tou.get("threshold_kwh", 1500)
-        
-        if import_total < threshold:
-            tier = tou.get("tier1", {})
-            peak = tier.get("generation_peak", 0.2852)
-            offpeak = tier.get("generation_offpeak", 0.2443)
-        else:
-            tier = tou.get("tier2", {})
-            peak = tier.get("generation_peak", 0.3852)
-            offpeak = tier.get("generation_offpeak", 0.3443)
-        
-        return peak, offpeak
-
-    def _get_non_tou_generation_rate(self) -> float:
-        """Get non-ToU generation rate in MYR/kWh.
-        
-        Uses stored tariffs if available, otherwise hardcoded default.
-        Note: Non-ToU uses tier1 rate (for ≤600 kWh threshold).
-        """
-        tariffs = self._get_stored_tariffs()
-        non_tou = tariffs.get("non_tou", {})
-        tier1 = non_tou.get("tier1", {})
-        return tier1.get("generation", 0.2703)
-
-    def _get_capacity_rate(self) -> float:
-        """Get capacity rate in MYR/kWh."""
-        tariffs = self._get_stored_tariffs()
-        shared = tariffs.get("shared", {})
-        return shared.get("capacity", 0.0455)
-
-    def _get_network_rate(self) -> float:
-        """Get network rate in MYR/kWh."""
-        tariffs = self._get_stored_tariffs()
-        shared = tariffs.get("shared", {})
-        return shared.get("network", 0.1285)
-
-    def _get_retailing_charge(self) -> float:
-        """Get retailing charge in MYR."""
-        tariffs = self._get_stored_tariffs()
-        shared = tariffs.get("shared", {})
-        return shared.get("retailing", DEFAULT_RETAILING_CHARGE)
-
-    def _get_ict_rate_from_stored(self, import_kwh: float, use_tou_logic: bool = True) -> Optional[float]:
-        """Get ICT rate from stored tiers if available.
-        
-        Args:
-            import_kwh: Total import kWh for tier lookup
-            use_tou_logic: If True, uses >= logic (ToU). If False, uses <= logic (non-ToU).
-            
-        Returns:
-            ICT rate in MYR/kWh, or None if no stored tiers available.
-        """
-        tariffs = self._get_stored_tariffs()
-        ict_tiers = tariffs.get("ict_tiers", [])
-        
-        if not ict_tiers:
+        rate = self._tariff_overrides.get("afa_rate")
+        if not _is_number(rate):
             return None
-        
-        # Sort tiers by min_kwh
-        sorted_tiers = sorted(ict_tiers, key=lambda x: x.get("min_kwh", 0))
-        
-        if use_tou_logic:
-            # ToU logic: find highest tier where import_kwh >= min_kwh
-            rate = sorted_tiers[0].get("rate_rm", -0.25)  # Default to first tier
-            for tier in sorted_tiers:
-                if import_kwh >= tier.get("min_kwh", 0):
-                    rate = tier.get("rate_rm", rate)
-            return rate
-        else:
-            # Non-ToU logic: find tier where import_kwh <= max_kwh
-            for tier in sorted_tiers:
-                if import_kwh <= tier.get("max_kwh", float("inf")):
-                    return tier.get("rate_rm", -0.25)
-            # If above all tiers, return 0 (no rebate)
-            return 0.0
+        if self._tariff_overrides.get("source") == TARIFF_SOURCE_API:
+            host = urlsplit(self._tariff_overrides.get("api_url") or "").hostname
+            if host in (None, urlsplit(AUTO_FETCH_API_URL).hostname):
+                return None
+        return rate
+
+    def rule_for(self, day: date) -> MonthRule:
+        """Return the threshold and AFA rate of a day's month."""
+        afa_rate = self._afa_override()
+        if afa_rate is None:
+            afa_rate = afa_for(day, self._published)
+        threshold = threshold_for(day, self._published, self._user_threshold)
+        return MonthRule(threshold.value, afa_rate)
+
+    def current_threshold(self) -> Threshold:
+        """Return the threshold in force today."""
+        return threshold_for(dt_util.now().date(), self._published, self._user_threshold)
+
+    def _rates(self) -> Rates:
+        """Return the stored tariffs, with the default for whatever they lack.
+
+        non_tou.threshold_kwh is ignored: older servers send 600 there, but the
+        upper energy rate starts above 1500 kWh.
+        """
+        def section(parent: Dict[str, Any], key: str) -> Dict[str, Any]:
+            return parent.get(key) or {}
+
+        def number(parent: Dict[str, Any], key: str, default: float) -> float:
+            value = parent.get(key)
+            return value if _is_number(value) else default
+
+        def tiers(model: Dict[str, Any], key: str, default: Tuple[float, float]) -> Tuple[float, float]:
+            return (
+                number(section(model, "tier1"), key, default[0]),
+                number(section(model, "tier2"), key, default[1]),
+            )
+
+        default = Rates()
+        tariffs = self._tariff_overrides.get("tariffs") or {}
+        tou = section(tariffs, "tou")
+        shared = section(tariffs, "shared")
+
+        # Only the last incentive tier may have no upper limit.
+        ict = sorted(
+            (number(tier, "max_kwh", math.inf), number(tier, "rate_rm", math.nan))
+            for tier in tariffs.get("ict_tiers") or []
+        )
+        if (
+            not ict
+            or any(math.isnan(rate) for _, rate in ict)
+            or any(math.isinf(limit) for limit, _ in ict[:-1])
+        ):
+            ict = default.ict
+
+        return Rates(
+            general=tiers(section(tariffs, "non_tou"), "generation", default.general),
+            tou_peak=tiers(tou, "generation_peak", default.tou_peak),
+            tou_offpeak=tiers(tou, "generation_offpeak", default.tou_offpeak),
+            tier_kwh=number(tou, "threshold_kwh", default.tier_kwh),
+            capacity=number(shared, "capacity", default.capacity),
+            network=number(shared, "network", default.network),
+            retail=number(shared, "retailing", default.retail),
+            ict=tuple(ict),
+        )
 
     def _is_peak_period(self, timestamp: datetime, is_holiday: bool) -> bool:
         """Determine if timestamp falls in peak period based on TNB ToU schedule."""
@@ -2273,88 +2250,6 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 peak_kwh, offpeak_kwh = 0.0, delta_kwh
         
         return (peak_kwh, offpeak_kwh)
-
-    def _lookup_ict_rate_tou(self, import_kwh: float) -> float:
-        """Lookup ICT rate for ToU calculation - uses >= logic.
-        
-        Uses stored ICT tiers if available, otherwise hardcoded defaults.
-        """
-        # Try stored tiers first
-        stored_rate = self._get_ict_rate_from_stored(import_kwh, use_tou_logic=True)
-        if stored_rate is not None:
-            return stored_rate
-        
-        # Fallback to hardcoded tiers
-        tiers = [
-            (1, -0.25),
-            (201, -0.245),
-            (251, -0.225),
-            (301, -0.21),
-            (351, -0.17),
-            (401, -0.145),
-            (451, -0.12),
-            (501, -0.105),
-            (551, -0.09),
-            (601, -0.075),
-            (651, -0.055),
-            (701, -0.045),
-            (751, -0.04),
-            (801, -0.025),
-            (851, -0.01),
-            (901, -0.005),
-        ]
-        
-        ict_rate = tiers[0][1]
-        for limit, rate in tiers:
-            if import_kwh >= limit:
-                ict_rate = rate
-        return ict_rate
-
-    def _lookup_ict_rate_non_tou(self, import_kwh: float) -> float:
-        """Lookup ICT rate for non-ToU calculation - uses <= logic.
-        
-        Uses stored ICT tiers if available, otherwise hardcoded defaults.
-        """
-        # Try stored tiers first
-        stored_rate = self._get_ict_rate_from_stored(import_kwh, use_tou_logic=False)
-        if stored_rate is not None:
-            return stored_rate
-        
-        # Fallback to hardcoded tiers
-        if import_kwh <= 200:
-            return -0.25
-        elif import_kwh <= 250:
-            return -0.245
-        elif import_kwh <= 300:
-            return -0.225
-        elif import_kwh <= 350:
-            return -0.21
-        elif import_kwh <= 400:
-            return -0.17
-        elif import_kwh <= 450:
-            return -0.145
-        elif import_kwh <= 500:
-            return -0.12
-        elif import_kwh <= 550:
-            return -0.105
-        elif import_kwh <= 600:
-            return -0.09
-        elif import_kwh <= 650:
-            return -0.075
-        elif import_kwh <= 700:
-            return -0.055
-        elif import_kwh <= 750:
-            return -0.045
-        elif import_kwh <= 800:
-            return -0.04
-        elif import_kwh <= 850:
-            return -0.025
-        elif import_kwh <= 900:
-            return -0.01
-        elif import_kwh <= 1000:
-            return -0.005
-        else:
-            return 0
 
     def _round_currency(self, value: float) -> float:
         """Round currency to 2 decimal places."""
@@ -2494,106 +2389,72 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         # Not in cache means it's not a holiday (already fetched all holidays for the year)
         return False
 
+    def _calculate_costs(
+        self,
+        import_kwh: float,
+        export_kwh: float,
+        peak_kwh: Optional[float],
+        cycle: Optional[Cycle],
+        as_of: Optional[date],
+    ) -> Tuple[Bill, Rates, float]:
+        """Return the bill, the rates it used and the AFA rate on the bill date.
+
+        The bill date is today unless given, and always within the cycle.
+        """
+        cycle = cycle or self._cycle
+        end = min(max(as_of or dt_util.now().date(), cycle.start), cycle.end)
+        rates = self._rates()
+        bill = calculate_bill(
+            import_kwh, export_kwh, cycle.start, end, self.rule_for, rates, peak_kwh
+        )
+        return bill, rates, self.rule_for(end).afa_rate
+
     def _calculate_tou_costs(
         self,
         import_peak: float,
         import_offpeak: float,
         export_total: float,
+        cycle: Optional[Cycle] = None,
+        as_of: Optional[date] = None,
     ) -> Dict[str, Any]:
-        """Calculate ToU-based costs following the template exactly.
-        
-        Uses stored tariffs from API if available, otherwise hardcoded defaults.
-        """
-        # Derived quantities (Excel: E2,E6,E7)
-        import_total = import_peak + import_offpeak
-        export_peak = min(import_peak, export_total)
-        export_offpeak = export_total - export_peak
-        
-        # Effective import energy rates (from stored tariffs or hardcoded)
-        gen_peak_eff, gen_off_eff = self._get_tou_generation_rates(import_total)
-        
-        # Fixed rates (from stored tariffs or hardcoded)
-        cap_rate = self._get_capacity_rate()
-        netw_rate = self._get_network_rate()
-        
-        # AFA & Retailing (using tariff overrides or defaults)
-        afa_rate = self._get_tariff_rate("afa_rate", DEFAULT_AFA_RATE)
-        afa_threshold = DEFAULT_AFA_THRESHOLD  # Future: can also be overridable
-        retailing_charge = self._get_retailing_charge()
-        
-        afa = 0.0 if import_total < afa_threshold else import_total * afa_rate
-        retailing = retailing_charge if import_total > afa_threshold else 0.0
-        
-        # ICT lookup (uses stored tiers or hardcoded)
-        ict_rate = self._lookup_ict_rate_tou(import_total)
-        ict_adj = import_total * ict_rate
-        
-        # Import-side charges
-        e10_peak = import_peak * gen_peak_eff
-        e11_off = import_offpeak * gen_off_eff
-        e13_cap = import_total * cap_rate
-        e14_netw = import_total * netw_rate
-        e12_afa = afa
-        e15_retail = retailing
-        e17_ict = ict_adj
-        e18_import_charge = e10_peak + e11_off + e12_afa + e13_cap + e14_netw + e15_retail + e17_ict
-        
-        # Service Tax & KWTBB (both based on E18)
-        e19_st = (e18_import_charge * 0.08) if import_total > 600 else 0.0
-        e20_kw = (e18_import_charge * 0.016) if import_total > 300 else 0.0
-        
-        # NEM rebate lines use tier1 base energy rates (always lowest tier for export credits)
-        nem_peak_rate, nem_off_rate = self._get_tou_generation_rates(0)  # tier1 rates
-        e23_nem_peak = -export_peak * nem_peak_rate
-        e24_nem_off = -export_offpeak * nem_off_rate
-        e25_nem_cap = -export_total * cap_rate
-        e26_nem_netw = -export_total * netw_rate
-        nem_rebate_sum = e23_nem_peak + e24_nem_off + e25_nem_cap + e26_nem_netw
-        
-        # Insentif Leveling
-        e28_insentif = -export_total * ict_rate
-        
-        # Cap total NEM credits at E18 (import base charge) — TNB never lets NEM exceed E18
-        # KWTBB and Service Tax are always payable and never offset by NEM.
-        nem_total_uncapped = nem_rebate_sum + e28_insentif  # negative value
-        nem_applied = max(nem_total_uncapped, -e18_import_charge)  # cap: can't exceed E18
-        nem_excess_rm = nem_total_uncapped - nem_applied  # negative = excess credit in RM
-        
-        # Convert excess RM to kWh using the average export credit rate
-        avg_export_rate_per_kwh = abs(nem_total_uncapped / export_total) if export_total > 0 else 0.0
-        nem_excess_kwh = abs(nem_excess_rm) / avg_export_rate_per_kwh if avg_export_rate_per_kwh > 0 else 0.0
-        
-        # Final total — NEM capped at E18, taxes always apply on top
-        e30_final = max(e18_import_charge + nem_applied, 0.0) + e19_st + e20_kw
+        """Calculate the ToU bill of a cycle's usage up to the bill date."""
+        # The sum of two floats can end up a hair above the threshold.
+        import_total = round(import_peak + import_offpeak, 6)
+        bill, rates, afa_rate = self._calculate_costs(
+            import_total, export_total, import_peak, cycle, as_of
+        )
+        tier = 1 if import_total > rates.tier_kwh else 0
+        peak_rate, offpeak_rate = rates.tou_peak[tier], rates.tou_offpeak[tier]
         
         return {
-            "total_cost": self._round_currency(e30_final),
-            "peak_cost": self._round_currency(e10_peak),
-            "off_peak_cost": self._round_currency(e11_off),
-            "charge_generation_peak": self._round_currency(e10_peak),
-            "charge_generation_offpeak": self._round_currency(e11_off),
-            "charge_afa": self._round_currency(e12_afa),
-            "charge_capacity": self._round_currency(e13_cap),
-            "charge_network": self._round_currency(e14_netw),
-            "charge_retailing": self._round_currency(e15_retail),
-            "charge_ict": self._round_currency(e17_ict),
-            "charge_service_tax": self._round_currency(e19_st),
-            "charge_kwtbb": self._round_currency(e20_kw),
-            "rebate_nem_peak": self._round_currency(e23_nem_peak),
-            "rebate_nem_offpeak": self._round_currency(e24_nem_off),
-            "rebate_nem_capacity": self._round_currency(e25_nem_cap),
-            "rebate_nem_network": self._round_currency(e26_nem_netw),
-            "rebate_insentif": self._round_currency(e28_insentif),
-            "nem_excess_kwh": round(nem_excess_kwh, 4),
-            "nem_applied": self._round_currency(nem_applied),
-            "nem_total_uncapped": self._round_currency(nem_total_uncapped),
-            "rate_generation_peak": gen_peak_eff,
-            "rate_generation_offpeak": gen_off_eff,
-            "rate_capacity": cap_rate,
-            "rate_network": netw_rate,
-            "rate_nem_peak": nem_peak_rate,
-            "rate_nem_offpeak": nem_off_rate,
-            "rate_ict": ict_rate,
+            "total_cost": bill.total,
+            "peak_cost": bill.peak,
+            "off_peak_cost": bill.offpeak,
+            "charge_generation_peak": bill.peak,
+            "charge_generation_offpeak": bill.offpeak,
+            "charge_afa": bill.afa,
+            "charge_capacity": bill.capacity,
+            "charge_network": bill.network,
+            "charge_retailing": bill.retail,
+            "charge_ict": bill.ict,
+            "charge_service_tax": bill.service_tax,
+            "charge_kwtbb": bill.kwtbb,
+            "rebate_nem_peak": bill.nem_peak,
+            "rebate_nem_offpeak": bill.nem_offpeak,
+            "rebate_nem_capacity": bill.nem_capacity,
+            "rebate_nem_network": bill.nem_network,
+            "rebate_insentif": bill.nem_ict,
+            "nem_excess_kwh": bill.nem_excess_kwh,
+            "nem_applied": bill.nem_applied,
+            "nem_total_uncapped": bill.nem_uncapped,
+            "rate_generation_peak": peak_rate,
+            "rate_generation_offpeak": offpeak_rate,
+            "rate_capacity": rates.capacity,
+            "rate_network": rates.network,
+            # Export is credited at the rate the import is charged at.
+            "rate_nem_peak": peak_rate,
+            "rate_nem_offpeak": offpeak_rate,
+            "rate_ict": bill.ict_rate,
             "rate_import": 0.0,  # Not used in ToU (uses peak/offpeak instead)
             "rate_afa": afa_rate,
             "tariff_source": self._tariff_overrides.get("source", TARIFF_SOURCE_DEFAULT),
@@ -2601,82 +2462,26 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         }
 
     def _calculate_non_tou_costs(
-        self, import_kwh: float, export_kwh: float
+        self,
+        import_kwh: float,
+        export_kwh: float,
+        cycle: Optional[Cycle] = None,
+        as_of: Optional[date] = None,
     ) -> Dict[str, Any]:
-        """Calculate non-ToU-based costs following the template exactly.
-        
-        Uses stored tariffs from API if available, otherwise hardcoded defaults.
-        """
-        # Get rates from stored tariffs or hardcoded defaults
-        gen_rate = self._get_non_tou_generation_rate()
-        cap_rate = self._get_capacity_rate()
-        netw_rate = self._get_network_rate()
-        retailing_charge = self._get_retailing_charge()
-        
-        # ICT Rate calculation (uses stored tiers or hardcoded)
-        ict_rate = self._lookup_ict_rate_non_tou(import_kwh)
-        
-        # Import calculation - First tier (up to 600 kWh)
-        import_tier1 = min(import_kwh, 600)
-        import_caj_tier1 = import_tier1 * gen_rate
-        import_capacity_tier1 = import_tier1 * cap_rate
-        import_network_tier1 = import_tier1 * netw_rate
-        import_runcit_tier1 = 0
-        import_ict_tier1 = import_tier1 * ict_rate
-        import_kwtbb_tier1 = (import_caj_tier1 + import_capacity_tier1 + import_network_tier1 + import_ict_tier1) * 0.016
-        
-        # Import calculation - Second tier (excess over 600 kWh)
-        import_tier2 = max(import_kwh - 600, 0)
-        import_caj_tier2 = import_tier2 * gen_rate
-        import_capacity_tier2 = import_tier2 * cap_rate
-        import_network_tier2 = import_tier2 * netw_rate
-        import_runcit_tier2 = retailing_charge if import_tier2 > 0 else 0
-        import_ict_tier2 = import_tier2 * ict_rate
-        import_kwtbb_tier2 = (import_caj_tier2 + import_capacity_tier2 + import_network_tier2 + import_ict_tier2) * 0.016
-        import_service_tax = (import_caj_tier2 + import_capacity_tier2 + import_network_tier2 + import_runcit_tier2 + import_ict_tier2) * 0.08
-        
-        # Import totals
-        total_import_caj = import_caj_tier1 + import_caj_tier2
-        total_import_capacity = import_capacity_tier1 + import_capacity_tier2
-        total_import_network = import_network_tier1 + import_network_tier2
-        total_import_runcit = import_runcit_tier1 + import_runcit_tier2
-        total_import_ict = import_kwh * ict_rate
-        total_import_kwtbb = (import_kwtbb_tier1 + import_kwtbb_tier2) if import_kwh > 300 else 0
-        total_import_service_tax = import_service_tax
-        
-        # Separate import base (offset-able by NEM) from taxes (always payable)
-        import_base = total_import_caj + total_import_capacity + total_import_network + total_import_runcit + total_import_ict
-        import_taxes = total_import_kwtbb + total_import_service_tax
-        
-        # Export calculation (credits) — negative values
-        export_caj = export_kwh * -gen_rate
-        export_capacity = export_kwh * -cap_rate
-        export_network = export_kwh * -netw_rate
-        export_ict = export_kwh * -ict_rate
-        
-        total_export_uncapped = export_caj + export_capacity + export_network + export_ict  # negative
-        
-        # Cap NEM credits at import_base — TNB never lets NEM exceed the base charges
-        # KWTBB and Service Tax are always payable and never offset by NEM.
-        total_export_applied = max(total_export_uncapped, -import_base)
-        nem_excess_rm = total_export_uncapped - total_export_applied  # negative = excess
-        
-        # Convert excess RM to kWh using average export credit rate
-        avg_export_rate_per_kwh = abs(total_export_uncapped / export_kwh) if export_kwh > 0 else 0.0
-        nem_excess_kwh = abs(nem_excess_rm) / avg_export_rate_per_kwh if avg_export_rate_per_kwh > 0 else 0.0
-        
-        # Final subtotal — NEM capped at import_base, taxes always apply on top
-        subtotal = max(import_base + total_export_applied, 0.0) + import_taxes
+        """Calculate the general tariff bill of a cycle's usage up to the bill date."""
+        import_kwh = round(import_kwh, 6)
+        bill, rates, _ = self._calculate_costs(import_kwh, export_kwh, None, cycle, as_of)
         
         return {
-            "total_cost": self._round_currency(subtotal),
-            "peak_cost": self._round_currency(0.0),
-            "off_peak_cost": self._round_currency(total_import_caj),
-            "nem_excess_kwh": round(nem_excess_kwh, 4),
-            "rate_import": gen_rate,
-            "rate_capacity": cap_rate,
-            "rate_network": netw_rate,
-            "rate_ict": ict_rate,
+            "total_cost": bill.total,
+            "peak_cost": bill.peak,
+            "off_peak_cost": bill.offpeak,
+            "charge_afa": bill.afa,
+            "nem_excess_kwh": bill.nem_excess_kwh,
+            "rate_import": rates.general[1 if import_kwh > rates.tier_kwh else 0],
+            "rate_capacity": rates.capacity,
+            "rate_network": rates.network,
+            "rate_ict": bill.ict_rate,
         }
 
     def _calculate_predictions(
@@ -2687,89 +2492,70 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         monthly_offpeak: float,
         monthly_export: float,
     ) -> Dict[str, Any]:
-        """Calculate hybrid cost predictions (Method 2 + Method 3)."""
-        days_elapsed = now.day
-        days_in_month = calendar.monthrange(now.year, now.month)[1]
-        days_remaining = days_in_month - days_elapsed
+        """Predict the bill of the whole billing cycle from the trend and history."""
+        cycle = self._cycle
+        cycle_days = (cycle.end - cycle.start).days + 1
+        days_elapsed = min(max((now.date() - cycle.start).days + 1, 1), cycle_days)
         
-        # Initialize predictions
+        def full_cycle_cost(import_kwh: float, peak: float, offpeak: float, export: float) -> float:
+            if self._tou_enabled:
+                costs = self._calculate_tou_costs(peak, offpeak, export, as_of=cycle.end)
+            else:
+                costs = self._calculate_non_tou_costs(import_kwh, export, as_of=cycle.end)
+            return costs["total_cost"]
+        
+        # Trend: the usage so far continues to the end of the cycle
+        scale = cycle_days / days_elapsed
+        projected_import = monthly_import * scale
+        trend_prediction = full_cycle_cost(
+            projected_import, monthly_peak * scale, monthly_offpeak * scale, monthly_export * scale
+        )
+        tolerance = trend_prediction * 0.05  # 5% dynamic tolerance
+        
         predictions = {
-            "predicted_monthly_cost": 0.0,
-            "predicted_monthly_kwh": 0.0,
-            "predicted_from_trend": None,
+            "days_elapsed": days_elapsed,
+            "days_remaining": cycle_days - days_elapsed,
+            "daily_average_kwh": self._round_energy(monthly_import / days_elapsed),
+            "daily_average_cost": self._round_currency(self._last_calculated_cost / days_elapsed),
+            "predicted_monthly_kwh": self._round_energy(projected_import),
+            "predicted_from_trend": trend_prediction,
             "predicted_from_history": None,
-            "prediction_confidence": "Low",
-            "daily_average_cost": 0.0,
-            "daily_average_kwh": 0.0,
-            "days_remaining": days_remaining,
+            "prediction_tolerance": self._round_currency(tolerance),
+            "prediction_range_min": self._round_currency(trend_prediction - tolerance),
+            "prediction_range_max": self._round_currency(trend_prediction + tolerance),
         }
         
-        if days_elapsed == 0:
-            return predictions
-        
-        # Calculate daily averages
-        daily_avg_kwh = monthly_import / days_elapsed
-        current_cost = self._last_calculated_cost
-        daily_avg_cost = current_cost / days_elapsed
-        
-        predictions["daily_average_kwh"] = self._round_energy(daily_avg_kwh)
-        predictions["daily_average_cost"] = self._round_currency(daily_avg_cost)
-        
-        # METHOD 2: Direct cost-based prediction (simplified and more accurate)
-        # Instead of projecting kWh then recalculating cost, directly average the cost
-        base_prediction = daily_avg_cost * days_in_month
-        tolerance_percent = 0.05  # 5% dynamic tolerance
-        tolerance = base_prediction * tolerance_percent
-        
-        trend_prediction = base_prediction
-        predictions["predicted_from_trend"] = self._round_currency(trend_prediction)
-        predictions["prediction_tolerance"] = self._round_currency(tolerance)
-        predictions["prediction_range_min"] = self._round_currency(base_prediction - tolerance)
-        predictions["prediction_range_max"] = self._round_currency(base_prediction + tolerance)
-        
-        # Still project kWh for reference (informational only)
-        projected_import = (monthly_import / days_elapsed) * days_in_month
-        predictions["predicted_monthly_kwh"] = self._round_energy(projected_import)
-        
-        # METHOD 3: Historical average prediction (if available)
-        historical_prediction = None
+        # History: average of the last 3 months (or fewer if not available)
         if len(self._historical_months) >= 2:
-            # Average of last 3 months (or fewer if not available)
             recent_months = list(self._historical_months.values())[-3:]
-            avg_historical_kwh = sum(m["total_kwh"] for m in recent_months) / len(recent_months)
+            total_kwh = sum(m["total_kwh"] for m in recent_months)
+            avg_historical_kwh = total_kwh / len(recent_months)
+            hist_export = sum(m.get("export_kwh", 0) for m in recent_months) / len(recent_months)
             
-            # Calculate cost at historical average
-            if self._tou_enabled:
-                # Use current peak/offpeak ratio
-                if monthly_import > 0:
-                    peak_ratio = monthly_peak / monthly_import
-                else:
-                    # Use historical ratio if available
-                    hist_peak_ratio = sum(m.get("peak_kwh", 0) for m in recent_months) / sum(m.get("total_kwh", 1) for m in recent_months)
-                    peak_ratio = hist_peak_ratio if hist_peak_ratio > 0 else 0.6
-                
-                hist_peak = avg_historical_kwh * peak_ratio
-                hist_offpeak = avg_historical_kwh * (1 - peak_ratio)
-                hist_export = sum(m.get("export_kwh", 0) for m in recent_months) / len(recent_months)
-                
-                hist_costs = self._calculate_tou_costs(hist_peak, hist_offpeak, hist_export)
-                historical_prediction = hist_costs["total_cost"]
+            # Use current peak/offpeak ratio, or the historical one if available
+            if monthly_import > 0:
+                peak_ratio = monthly_peak / monthly_import
             else:
-                hist_export = sum(m.get("export_kwh", 0) for m in recent_months) / len(recent_months)
-                hist_costs = self._calculate_non_tou_costs(avg_historical_kwh, hist_export)
-                historical_prediction = hist_costs["total_cost"]
+                hist_peak = sum(m.get("peak_kwh", 0) for m in recent_months)
+                peak_ratio = hist_peak / total_kwh if hist_peak > 0 and total_kwh > 0 else 0.6
             
-            predictions["predicted_from_history"] = self._round_currency(historical_prediction)
+            historical_prediction = full_cycle_cost(
+                avg_historical_kwh,
+                avg_historical_kwh * peak_ratio,
+                avg_historical_kwh * (1 - peak_ratio),
+                hist_export,
+            )
+            predictions["predicted_from_history"] = historical_prediction
             
             # HYBRID: Weighted prediction based on days elapsed
             if days_elapsed < 7:
-                # Early month: trust history more (70% history, 30% trend)
+                # Early in the cycle: trust history more (70% history, 30% trend)
                 weight_trend = 0.3
             elif days_elapsed > 20:
-                # Late month: trust current trend more (80% trend, 20% history)
+                # Late in the cycle: trust current trend more (80% trend, 20% history)
                 weight_trend = 0.8
             else:
-                # Mid month: balanced (60% trend, 40% history)
+                # Middle of the cycle: balanced (60% trend, 40% history)
                 weight_trend = 0.6
             
             weight_history = 1 - weight_trend
@@ -2780,25 +2566,21 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             
             # Set confidence level
             months_count = len(self._historical_months)
-            if months_count >= 3:
-                predictions["prediction_confidence"] = "High"
-            elif months_count >= 1:
-                predictions["prediction_confidence"] = "Medium"
-            else:
-                predictions["prediction_confidence"] = "Low"
+            predictions["prediction_confidence"] = "High" if months_count >= 3 else "Medium"
             
             # Populate prediction method sensor
+            trend_percent, history_percent = round(weight_trend * 100), round(weight_history * 100)
             predictions["prediction_method"] = "Hybrid (Cost + History)"
             predictions["prediction_method_details"] = {
                 "method": "hybrid",
-                "trend_weight": int(weight_trend * 100),
-                "history_weight": int(weight_history * 100),
+                "trend_weight": trend_percent,
+                "history_weight": history_percent,
                 "historical_months": months_count,
-                "description": f"Using hybrid prediction: {int(weight_trend * 100)}% cost trend (RM {trend_prediction:.2f}) + {int(weight_history * 100)}% historical average (RM {historical_prediction:.2f}) = RM {hybrid_prediction:.2f}"
+                "description": f"Using hybrid prediction: {trend_percent}% usage trend (RM {trend_prediction:.2f}) + {history_percent}% historical average (RM {historical_prediction:.2f}) = RM {hybrid_prediction:.2f}"
             }
         else:
-            # No history: use Method 2 only
-            predictions["predicted_monthly_cost"] = self._round_currency(trend_prediction)
+            # No history: use the trend only
+            predictions["predicted_monthly_cost"] = trend_prediction
             predictions["prediction_confidence"] = "Low" if days_elapsed < 7 else "Medium"
             
             # Populate prediction method sensor
@@ -2808,7 +2590,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 "trend_weight": 100,
                 "history_weight": 0,
                 "historical_months": 0,
-                "description": f"Using direct cost averaging: RM {current_cost:.2f} over {days_elapsed} days = RM {daily_avg_cost:.2f}/day × {days_in_month} days = RM {trend_prediction:.2f} ± {tolerance:.2f}"
+                "description": f"Using usage trend: {monthly_import:.0f} kWh over {days_elapsed} days = {projected_import:.0f} kWh over the {cycle_days}-day billing cycle = RM {trend_prediction:.2f} ± {tolerance:.2f}"
             }
         
         return predictions
@@ -2837,10 +2619,11 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             target_import_kwh: Hypothetical total import kWh
             export_kwh: Export kWh (fixed, from actual data)
             current_import_kwh: Current import for delta-based distribution (optional)
-            return_both: If True, returns dict with both tou and non_tou costs
+            return_both: If True, returns dict with both tou and non_tou costs,
+                and the AFA charge in the primary one
             
         Returns:
-            Total bill in MYR (float) or dict with tou/non_tou costs if return_both=True
+            Total bill in MYR (float) or dict if return_both=True
         """
         # Get current peak/offpeak for proportional distribution
         current_peak = self._monthly_data.get("import_peak", 0)
@@ -2876,6 +2659,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             return {
                 "tou": tou_result["total_cost"],
                 "non_tou": non_tou_result["total_cost"],
+                "afa": (tou_result if self._tou_enabled else non_tou_result)["charge_afa"],
             }
         
         # Return primary cost based on ToU mode
@@ -2884,73 +2668,12 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         else:
             return non_tou_result["total_cost"]
 
-    def _generate_afa_explanation(
-        self,
-        zone: str,
-        current_import: float,
-        cost_now: float,
-        cost_600: float,
-        kwh_to_600: float,
-        afa_savings: float,
-        avg_marginal_rate: Optional[float],
-    ) -> str:
-        """Generate human-readable explanation of AFA optimization situation.
-        
-        Args:
-            zone: "weird", "value", "normal", or "above_threshold"
-            current_import: Current month import kWh
-            cost_now: Bill at current import
-            cost_600: Bill at 600 kWh
-            kwh_to_600: 600 - current_import
-            afa_savings: cost_now - cost_600 (positive = weird zone)
-            avg_marginal_rate: Cost per extra kWh to 600 (if < 600)
-            
-        Returns:
-            Explanation string
-        """
-        if zone == "above_threshold":
-            afa_rate = self._get_tariff_rate("afa_rate", DEFAULT_AFA_RATE)
-            afa_amount = current_import * afa_rate
-            return (
-                f"Already above 600 kWh ({current_import:.0f} kWh). "
-                f"AFA rebate of RM {afa_amount:.2f} is active."
-            )
-        
-        if zone == "weird":
-            return (
-                f"AFA weird zone: {current_import:.0f} kWh = RM {cost_now:.2f}. "
-                f"If 600 kWh: RM {cost_600:.2f}. "
-                f"Extra {kwh_to_600:.0f} kWh could SAVE RM {afa_savings:.2f} due to AFA rebate."
-            )
-        
-        if zone == "value":
-            extra_cost = cost_600 - cost_now
-            rate_str = f"RM {avg_marginal_rate:.2f}/kWh" if avg_marginal_rate else "N/A"
-            return (
-                f"Value opportunity: {current_import:.0f} kWh = RM {cost_now:.2f}. "
-                f"If 600 kWh: RM {cost_600:.2f}. "
-                f"Extra {kwh_to_600:.0f} kWh costs only RM {extra_cost:.2f} ({rate_str} - below normal rates)."
-            )
-        
-        # Normal zone
-        savings = cost_600 - cost_now  # Positive means 600 costs more
-        if avg_marginal_rate is not None and kwh_to_600 > 0:
-            return (
-                f"Normal zone: {current_import:.0f} kWh = RM {cost_now:.2f}. "
-                f"If 600 kWh: RM {cost_600:.2f} (RM {avg_marginal_rate:.2f}/kWh extra). "
-                f"Staying below 600 kWh saves RM {savings:.2f}."
-            )
-        return (
-            f"Current: {current_import:.0f} kWh = RM {cost_now:.2f}. "
-            f"If 600 kWh: RM {cost_600:.2f}."
-        )
-
     def _generate_afa_explanation_v2(
         self,
         zone: str,
         label: str,
         current_import: float,
-        best_target: int,
+        best_target: float,
         cost_now: float,
         cost_target: float,
         marginal_rate: float,
@@ -2983,13 +2706,13 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             return (
                 f"Weird zone: Using more saves money! "
                 f"Current: {current_import:.0f} kWh (RM {cost_now:.2f}). "
-                f"Target: {best_target} kWh (RM {cost_target:.2f}). "
+                f"Target: {best_target:g} kWh (RM {cost_target:.2f}). "
                 f"Add {delta_kwh:.0f} kWh to save RM {savings:.2f}."
             )
         
         if label == "super_value":
             return (
-                f"Super value! Extra kWh to {best_target} kWh costs only "
+                f"Super value! Extra kWh to {best_target:g} kWh costs only "
                 f"RM {marginal_rate:.2f}/kWh (vs {avg_rate_str} average). "
                 f"Current: {current_import:.0f} kWh (RM {cost_now:.2f}). "
                 f"Add {delta_kwh:.0f} kWh for RM {delta_cost:.2f} extra."
@@ -2997,7 +2720,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         
         if label == "value":
             return (
-                f"Value opportunity: Extra kWh to {best_target} kWh costs "
+                f"Value opportunity: Extra kWh to {best_target:g} kWh costs "
                 f"RM {marginal_rate:.2f}/kWh (below {avg_rate_str} average). "
                 f"Current: {current_import:.0f} kWh (RM {cost_now:.2f}). "
                 f"Add {delta_kwh:.0f} kWh for RM {delta_cost:.2f} extra."
@@ -3026,23 +2749,25 @@ class TNBDataCoordinator(DataUpdateCoordinator):
     def _calculate_optimization_data(self) -> Dict[str, Any]:
         """Calculate all optimization sensor data in one pass.
         
-        Uses MARGINAL RATE approach to find the best target import in 550-600 kWh range.
+        Uses MARGINAL RATE approach to find the best target import near the threshold.
         Computes SEPARATE recommendations for ToU and non-ToU models.
         
         Key principles:
         - Target is always >= current_import (practical, actionable)
-        - Search range: 550-600 kWh in 5 kWh steps
+        - Search range: from 50 kWh below the threshold in 5 kWh steps, and 1 kWh above it
+        - saves_money is only possible if the bill 1 kWh above the threshold is lower than now
         - Primary metric: marginal rate = (cost_target - cost_now) / (target - current)
         - Labels based on marginal rate vs average rate
         - Option B gating: only recommend if label is favorable (saves_money/super_value/value)
-        - Z2-B: stay_put zone when current >= 550 and not worth moving up
+        - Z2-B: stay_put zone when current is in that range and not worth moving up
         - Both ToU and non-ToU computed independently
         
         Returns:
             Dict with keys for all optimization sensors and rich attributes
         """
         FAVORABLE_LABELS = {"saves_money", "super_value", "value"}
-        STAY_PUT_THRESHOLD = 550  # Z2-B: only use stay_put zone when >= this
+        threshold = self.current_threshold().value
+        stay_put_from = threshold - 50  # Z2-B: only use stay_put zone when >= this
         
         # Get current month data
         current_import = self._monthly_data.get("import_total", 0.0)
@@ -3066,33 +2791,36 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             avg_rate_now_tou = None
             avg_rate_now_non_tou = None
         
-        # Cost at exactly 600 kWh (AFA threshold) for reference
+        # Cost at exactly the threshold, which is still exempt. The names with
+        # 600 in them are older than the 800 kWh threshold.
         costs_600 = self._simulate_bill_for_import(
-            600.0, export_total, current_import, return_both=True
+            threshold, export_total, current_import, return_both=True
         )
         cost_600_tou = costs_600["tou"]
         cost_600_non_tou = costs_600["non_tou"]
         cost_600_primary = cost_600_tou if self._tou_enabled else cost_600_non_tou
         
-        # =========================================================================
-        # MARGINAL RATE OPTIMIZATION: Find best target in 550-600 range
-        # =========================================================================
-        
-        # Edge case: already above 600 kWh
-        if current_import >= 600:
+        # Edge case: already above the threshold
+        if current_import > threshold:
             return self._build_above_threshold_result(
+                threshold, costs_now["afa"],
                 current_import, export_total, 
                 cost_now_tou, cost_now_non_tou,
                 cost_600_tou, cost_600_non_tou,
                 avg_rate_now_tou, avg_rate_now_non_tou
             )
         
-        # Generate candidate targets: 550 to 600 in 5 kWh steps, filtered to >= current
-        candidates = [t for t in range(550, 605, 5) if t >= current_import]
+        # The first kWh above the threshold brings AFA, retail charge and tax
+        costs_above = self._simulate_bill_for_import(
+            threshold + 1, export_total, current_import, return_both=True
+        )
+        cost_above_primary = costs_above["tou"] if self._tou_enabled else costs_above["non_tou"]
         
-        # If no candidates (current_import > 600 handled above, but edge case)
-        if not candidates:
-            candidates = [600]  # Fallback to 600
+        # =========================================================================
+        # MARGINAL RATE OPTIMIZATION: Find best target near the threshold
+        # =========================================================================
+        
+        candidates = [stay_put_from + step for step in range(0, 55, 5)] + [threshold + 1]
         
         # Evaluate each candidate for BOTH models
         best_target_tou = None
@@ -3107,8 +2835,9 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         for target in candidates:
             delta_kwh = target - current_import
             
-            # Skip if delta is 0 (current == target)
-            if delta_kwh <= 0:
+            # Skip what is already used. Below 1 kWh the rounding of the bill
+            # to a sen hides the marginal rate.
+            if delta_kwh < 1:
                 continue
             
             # Simulate cost at this target
@@ -3121,8 +2850,12 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             marginal_non_tou = (costs_target["non_tou"] - cost_now_non_tou) / delta_kwh
             
             # Classify labels for this candidate
-            label_tou_candidate = self._classify_marginal_label(marginal_tou, avg_rate_now_tou)
-            label_non_tou_candidate = self._classify_marginal_label(marginal_non_tou, avg_rate_now_non_tou)
+            label_tou_candidate = self._classify_marginal_label(
+                marginal_tou, avg_rate_now_tou, costs_above["tou"] < cost_now_tou
+            )
+            label_non_tou_candidate = self._classify_marginal_label(
+                marginal_non_tou, avg_rate_now_non_tou, costs_above["non_tou"] < cost_now_non_tou
+            )
             
             evaluated_targets.append({
                 "target_kwh": target,
@@ -3153,10 +2886,10 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         # ToU model gating
         if best_label_tou is None or best_label_tou not in FAVORABLE_LABELS:
             # Not favorable - recommend staying at current
-            final_target_tou = int(current_import)
+            final_target_tou = current_import
             final_marginal_tou = 0.0
             # Z2-B: only use stay_put zone when >= threshold, else normal
-            if current_import >= STAY_PUT_THRESHOLD:
+            if current_import >= stay_put_from:
                 final_label_tou = "stay_put"
                 zone_tou = "stay_put"
             else:
@@ -3178,10 +2911,10 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         # Non-ToU model gating
         if best_label_non_tou is None or best_label_non_tou not in FAVORABLE_LABELS:
             # Not favorable - recommend staying at current
-            final_target_non_tou = int(current_import)
+            final_target_non_tou = current_import
             final_marginal_non_tou = 0.0
             # Z2-B: only use stay_put zone when >= threshold, else normal
-            if current_import >= STAY_PUT_THRESHOLD:
+            if current_import >= stay_put_from:
                 final_label_non_tou = "stay_put"
                 zone_non_tou = "stay_put"
             else:
@@ -3235,11 +2968,11 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         # Savings if at ideal (vs current cost)
         savings_if_ideal = -delta_cost_primary if delta_cost_primary < 0 else 0.0
         
-        # AFA optimization savings (vs 600 kWh reference)
-        afa_savings = cost_now_primary - cost_600_primary
+        # AFA optimization savings: positive only if going above the threshold is cheaper
+        afa_savings = cost_now_primary - cost_above_primary
         
-        # Marginal rate to 600 (for backward compatibility)
-        kwh_to_600 = 600.0 - current_import
+        # Marginal rate to the threshold (for backward compatibility)
+        kwh_to_600 = threshold - current_import
         if kwh_to_600 > 0:
             marginal_to_600_tou = (cost_600_tou - cost_now_tou) / kwh_to_600
             marginal_to_600_non_tou = (cost_600_non_tou - cost_now_non_tou) / kwh_to_600
@@ -3263,7 +2996,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         
         # Debug logging for validation
         _LOGGER.debug(
-            "AFA Optimization: import=%.1f kWh, tou_target=%d (%s), non_tou_target=%d (%s), "
+            "AFA Optimization: import=%.1f kWh, tou_target=%.1f (%s), non_tou_target=%.1f (%s), "
             "primary=%s, zone=%s",
             current_import, final_target_tou, final_label_tou,
             final_target_non_tou, final_label_non_tou,
@@ -3295,7 +3028,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 "cost_now_myr": self._round_currency(cost_now_tou),
                 "cost_target_myr": self._round_currency(costs_final_tou["tou"]),
                 "cost_600_myr": self._round_currency(cost_600_tou),
-                "recommended_target_kwh": final_target_tou,
+                "recommended_target_kwh": self._round_energy(final_target_tou),
                 "delta_kwh": self._round_energy(delta_to_target_tou),
                 "delta_cost_myr": self._round_currency(delta_cost_to_target_tou),
                 "marginal_rate_myr_per_kwh": self._round_rate(final_marginal_tou),
@@ -3305,7 +3038,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 "label": final_label_tou,
                 "zone": zone_tou,
                 # Backward compatibility aliases
-                "best_target_kwh": final_target_tou,
+                "best_target_kwh": self._round_energy(final_target_tou),
                 "delta_kwh_to_target": self._round_energy(delta_to_target_tou),
                 "delta_cost_to_target_myr": self._round_currency(delta_cost_to_target_tou),
                 "marginal_rate_to_target": self._round_rate(final_marginal_tou),
@@ -3319,7 +3052,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 "cost_now_myr": self._round_currency(cost_now_non_tou),
                 "cost_target_myr": self._round_currency(costs_final_non_tou["non_tou"]),
                 "cost_600_myr": self._round_currency(cost_600_non_tou),
-                "recommended_target_kwh": final_target_non_tou,
+                "recommended_target_kwh": self._round_energy(final_target_non_tou),
                 "delta_kwh": self._round_energy(delta_to_target_non_tou),
                 "delta_cost_myr": self._round_currency(delta_cost_to_target_non_tou),
                 "marginal_rate_myr_per_kwh": self._round_rate(final_marginal_non_tou),
@@ -3329,7 +3062,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 "label": final_label_non_tou,
                 "zone": zone_non_tou,
                 # Backward compatibility aliases
-                "best_target_kwh": final_target_non_tou,
+                "best_target_kwh": self._round_energy(final_target_non_tou),
                 "delta_kwh_to_target": self._round_energy(delta_to_target_non_tou),
                 "delta_cost_to_target_myr": self._round_currency(delta_cost_to_target_non_tou),
                 "marginal_rate_to_target": self._round_rate(final_marginal_non_tou),
@@ -3345,7 +3078,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             "kwh_to_600": self._round_energy(kwh_to_600),
             "delta_to_ideal_kwh": self._round_energy(delta_to_target),
             "avg_marginal_rate": self._round_rate(avg_marginal_rate),
-            "afa_rate": self._get_tariff_rate("afa_rate", DEFAULT_AFA_RATE),
+            "afa_rate": self.rule_for(dt_util.now().date()).afa_rate,
             
             # Debug info
             "evaluated_targets": evaluated_targets,
@@ -3354,12 +3087,13 @@ class TNBDataCoordinator(DataUpdateCoordinator):
     def _classify_marginal_label(
         self, 
         marginal_rate: float, 
-        avg_rate_now: Optional[float]
+        avg_rate_now: Optional[float],
+        can_save: bool,
     ) -> str:
         """Classify marginal rate into a human-readable label.
         
         Labels based on marginal rate relative to average rate:
-        - saves_money: marginal < 0 (using more reduces bill)
+        - saves_money: marginal < 0 (using more reduces bill) and can_save
         - super_value: marginal <= 0.25 * avg_rate
         - value: marginal <= 0.60 * avg_rate
         - normal: marginal <= 1.00 * avg_rate
@@ -3370,13 +3104,14 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         Args:
             marginal_rate: Cost per extra kWh to target
             avg_rate_now: Current average cost per kWh
+            can_save: Whether going above the threshold really costs less than now
             
         Returns:
             Label string
         """
         # Saves money: marginal rate is negative
         if marginal_rate < 0:
-            return "saves_money"
+            return "saves_money" if can_save else "normal"
         
         # Handle edge cases where avg_rate is None, zero, or negative
         if avg_rate_now is None or avg_rate_now <= 0:
@@ -3398,6 +3133,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
     
     def _build_above_threshold_result(
         self,
+        threshold: float,
+        afa_amount: float,
         current_import: float,
         export_total: float,
         cost_now_tou: float,
@@ -3407,20 +3144,23 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         avg_rate_now_tou: Optional[float],
         avg_rate_now_non_tou: Optional[float],
     ) -> Dict[str, Any]:
-        """Build result dict for above_threshold case (current >= 600 kWh).
+        """Build result dict for above_threshold case.
         
-        When already above 600 kWh, there's no target to recommend.
+        When already above the threshold, there's no target to recommend.
         Just report current state.
         """
         cost_now_primary = cost_now_tou if self._tou_enabled else cost_now_non_tou
         avg_rate_primary = avg_rate_now_tou if self._tou_enabled else avg_rate_now_non_tou
         
-        afa_rate = self._get_tariff_rate("afa_rate", DEFAULT_AFA_RATE)
-        afa_amount = current_import * afa_rate
+        if afa_amount:
+            kind = "surcharge" if afa_amount > 0 else "rebate"
+            afa_text = f"AFA {kind} of RM {abs(afa_amount):.2f} is active. "
+        else:
+            afa_text = "AFA is RM 0.00. "
         
         explanation = (
-            f"Already above 600 kWh ({current_import:.0f} kWh). "
-            f"AFA rebate of RM {afa_amount:.2f} is active. "
+            f"Already above {threshold:g} kWh ({current_import:.0f} kWh). "
+            f"{afa_text}"
             f"Average rate: RM {avg_rate_primary:.2f}/kWh."
         )
         
@@ -3481,7 +3221,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             "kwh_to_600": 0.0,
             "delta_to_ideal_kwh": 0.0,
             "avg_marginal_rate": None,
-            "afa_rate": afa_rate,
+            "afa_rate": self.rule_for(dt_util.now().date()).afa_rate,
             
             # Debug info
             "evaluated_targets": [],
@@ -3548,7 +3288,7 @@ class TNBSensor(CoordinatorEntity, RestoreEntity, SensorEntity):
                 "trend_weight": method_details.get("trend_weight"),
                 "history_weight": method_details.get("history_weight"),
                 "historical_months": method_details.get("historical_months"),
-                "days_elapsed": self.coordinator.data.get("days_remaining"),
+                "days_elapsed": self.coordinator.data.get("days_elapsed"),
                 "daily_average_cost": self.coordinator.data.get("daily_average_cost"),
                 "description": method_details.get("description"),
             })

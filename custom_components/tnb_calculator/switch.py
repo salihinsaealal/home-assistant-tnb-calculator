@@ -8,15 +8,16 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from .const import (
     DEFAULT_NAME,
     DOMAIN,
-    DEFAULT_AFA_RATE,
     DEFAULT_RETAILING_CHARGE,
     TARIFF_SOURCE_DEFAULT,
     AUTO_FETCH_API_URL,
 )
+from .rates import BUILT_IN, afa_for
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -121,7 +122,7 @@ class TNBAutoFetchSwitch(CoordinatorEntity, SwitchEntity):
         else:
             # Show info when disabled
             attrs["info"] = "Using hardcoded default rates"
-            attrs["default_afa_rate"] = DEFAULT_AFA_RATE
+            attrs["default_afa_rate"] = afa_for(dt_util.now().date(), BUILT_IN)
             attrs["default_capacity_rate"] = 0.0455
             attrs["default_network_rate"] = 0.1285
             attrs["default_retailing_charge"] = DEFAULT_RETAILING_CHARGE
