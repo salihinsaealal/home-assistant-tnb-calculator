@@ -94,7 +94,7 @@ from .readings import (
     step,
     to_kwh,
 )
-from .tariff import Bill, MonthRule, Rates, calculate_bill
+from .tariff import Bill, MonthRule, Rates, RuleFor, calculate_bill
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -326,8 +326,9 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._meters: Dict[str, MeterState] = {}
         # The cycle that closed last, which late energy can still change:
         # Cycle.to_dict() with "key" (its history entry), "nem_added" (its share
-        # of the NEM balance), "nem_locked" (the user has set the balance since)
-        # and "tou" (it was billed on the ToU tariff).
+        # of the NEM balance), "nem_locked" (the user has set the balance since),
+        # "tou" (it was billed on the ToU tariff), and the "user_threshold" and
+        # "afa_override" it was billed with, or null.
         self._closed: Optional[Dict[str, Any]] = None
         self._published: Published = BUILT_IN
         self._published_at: Optional[str] = None
@@ -533,6 +534,10 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 raise ValueError(f"expected text, got {type(data).__name__}")
             return data
 
+        def afa_override(data: Any) -> None:
+            if not _is_number(data) or not -1 <= data <= 1:
+                raise ValueError("not a rate")
+
         def closed_cycle(data: Any) -> Dict[str, Any]:
             Cycle.from_dict(data)
             if (
@@ -542,6 +547,19 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 or not isinstance(data.get("tou", False), bool)
             ):
                 raise ValueError("unusable values")
+            data = dict(data)
+            for name, parse in (
+                ("user_threshold", UserThreshold.from_dict),
+                ("afa_override", afa_override),
+            ):
+                try:
+                    if data.get(name) is not None:
+                        parse(data[name])
+                except Exception as ex:  # the present setting is used instead
+                    _LOGGER.warning(
+                        "Ignoring damaged stored data (%s of the closed cycle): %s", name, ex
+                    )
+                    del data[name]
             return data
 
         cycle = read("cycle", ext.get("cycle"), Cycle.from_dict, None)
@@ -679,6 +697,14 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             if self._billing_start_day != self._cycle.configured_day:
                 self._cycle = with_day(self._cycle, self._billing_start_day, now.date())
 
+            # Fetch holidays daily. First, because new rates below close a
+            # finished cycle, which needs them to divide its last energy.
+            if self._tou_enabled:
+                await self._fetch_holidays_if_needed(now)
+            if self._stopped:
+                # Unloaded during the fetch above. The next load counts the energy.
+                return self.data or {}
+
             # If AFA source is API (simple endpoint) and full auto-fetch is disabled,
             # refresh AFA-only rate from /afa/simple at most once per week.
             if not self._auto_fetch_enabled and self._tariff_overrides.get("source") == TARIFF_SOURCE_API:
@@ -760,11 +786,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                         )
 
             is_holiday = False
-            if self._tou_enabled:
-                # Fetch holidays daily
-                await self._fetch_holidays_if_needed(now)
             if self._stopped:
-                # Unloaded during the fetches above. The next load counts the energy.
                 return self.data or {}
             now = dt_util.now()  # the fetches above can take a while
             if self._tou_enabled:
@@ -1298,6 +1320,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 _LOGGER.warning("Invalid AFA rate: %s (must be -1 to 1)", afa_rate)
                 return
             
+            self.bring_up_to_date()
             self._tariff_overrides["afa_rate"] = afa_rate
             self._tariff_overrides["source"] = TARIFF_SOURCE_MANUAL
             self._afa_url = None
@@ -1404,6 +1427,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                     url
                 )
                 
+                self.bring_up_to_date()
                 self._tariff_overrides = overrides
                 self._afa_url = url
                 await self._save_monthly_data()
@@ -1540,6 +1564,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                         url
                     )
                 
+                self.bring_up_to_date()
                 self._tariff_overrides = overrides
                 self._afa_url = url
                 await self._save_monthly_data()
@@ -1594,6 +1619,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             # Disable auto-fetch and reset ALL tariff overrides
             _LOGGER.info("Auto-fetch disabled - resetting all tariff rates to hardcoded defaults")
             
+            self.bring_up_to_date()
             self._auto_fetch_enabled = False
             self._auto_fetch_last_error = None
             
@@ -1660,6 +1686,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             return False
         
         # Update tariff overrides
+        self.bring_up_to_date()
         self._tariff_overrides["afa_rate"] = afa_rate
         self._tariff_overrides["source"] = TARIFF_SOURCE_WEBHOOK
         self._afa_url = None
@@ -1725,16 +1752,17 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         """Count up to now, and close a finished cycle, before the user changes a value.
 
         Otherwise a change between the end of a cycle and the next update would
-        go to the old cycle.
+        go to the old cycle. After an unload the next coordinator does it.
         """
-        self._take_readings(dt_util.now())
+        if not self._stopped:
+            self._take_readings(dt_util.now())
 
     @contextmanager
     def _all_or_nothing(self) -> Iterator[None]:
         """Undo every change if booking energy fails, so that the next update counts it."""
         names = (
             "_meters", "_monthly_data", "_daily_data", "_historical_months",
-            "_cycle", "_closed", "_nem_credit_balance_kwh",
+            "_cycle", "_closed", "_nem_credit_balance_kwh", "_user_threshold",
         )
         before = {
             name: copy.deepcopy(getattr(self, name)) for name in names if hasattr(self, name)
@@ -1897,17 +1925,23 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         return usage["total_kwh"] < 0.05 or abs(usage["total_kwh"] - split) < 0.05
 
     def _history_entry(
-        self, cycle: Cycle, usage: Dict[str, float], tou: bool, actual_cost: Optional[float]
+        self,
+        cycle: Cycle,
+        usage: Dict[str, float],
+        tou: bool,
+        actual_cost: Optional[float],
+        rule_for: Optional[RuleFor] = None,
     ) -> Dict[str, Any]:
         """Bill a whole cycle and return its history entry."""
         if tou:
             costs = self._calculate_tou_costs(
                 usage["peak_kwh"], usage["offpeak_kwh"], usage["export_kwh"],
-                cycle=cycle, as_of=cycle.end,
+                cycle=cycle, as_of=cycle.end, rule_for=rule_for,
             )
         else:
             costs = self._calculate_non_tou_costs(
-                usage["total_kwh"], usage["export_kwh"], cycle=cycle, as_of=cycle.end
+                usage["total_kwh"], usage["export_kwh"],
+                cycle=cycle, as_of=cycle.end, rule_for=rule_for,
             )
         return {
             **usage,
@@ -1965,7 +1999,13 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             "nem_added": excess,
             "nem_locked": False,
             "tou": tou,
+            "user_threshold": None,
+            "afa_override": self._afa_override(),
         }
+        if self._user_threshold:
+            # The closed cycle has its own copy from here on.
+            self._user_threshold = self._user_threshold.needed_from(cycle.start)
+            self._closed["user_threshold"] = self._user_threshold.to_dict()
         # A cycle that passed while Home Assistant was off, without any usage
         # found, is not stored: empty months would push real ones out.
         if keep_empty or entry["total_kwh"] or entry["export_kwh"]:
@@ -1990,7 +2030,12 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             usage["offpeak_kwh"] += offpeak
         usage["export_kwh"] += sum(energy.get("export", (0.0, 0.0)))
 
-        entry = {**old, **self._history_entry(cycle, usage, tou, old.get("actual_cost"))}
+        entry = {
+            **old,
+            **self._history_entry(
+                cycle, usage, tou, old.get("actual_cost"), self._closed_rule()
+            ),
+        }
         self._store_history(closed["key"], entry)
         excess = entry["nem_excess_kwh"]
         if not closed["nem_locked"]:
@@ -2219,11 +2264,27 @@ class TNBDataCoordinator(DataUpdateCoordinator):
 
     def rule_for(self, day: date) -> MonthRule:
         """Return the threshold and AFA rate of a day's month."""
-        afa_rate = self._afa_override()
-        if afa_rate is None:
-            afa_rate = afa_for(day, self._published)
-        threshold = threshold_for(day, self._published, self._user_threshold)
-        return MonthRule(threshold.value, afa_rate)
+        return self._rule(day, self._user_threshold, self._afa_override())
+
+    def _rule(
+        self, day: date, user: Optional[UserThreshold], afa_override: Optional[float]
+    ) -> MonthRule:
+        """Return a month's rule: the user's settings, or else TNB's values."""
+        afa_rate = afa_for(day, self._published) if afa_override is None else afa_override
+        return MonthRule(threshold_for(day, self._published, user).value, afa_rate)
+
+    def _closed_rule(self) -> RuleFor:
+        """Return the rule of the closed cycle, with the user's settings of that time.
+
+        Data stored before they were kept uses the present ones.
+        """
+        user, afa_override = self._user_threshold, self._afa_override()
+        if "user_threshold" in self._closed:
+            stored = self._closed["user_threshold"]
+            user = UserThreshold.from_dict(stored) if stored else None
+        if "afa_override" in self._closed:
+            afa_override = self._closed["afa_override"]
+        return lambda day: self._rule(day, user, afa_override)
 
     def current_threshold(self) -> Threshold:
         """Return the threshold in force today."""
@@ -2232,14 +2293,21 @@ class TNBDataCoordinator(DataUpdateCoordinator):
     async def async_set_afa_threshold(self, value: float) -> None:
         """Use the user's threshold, from the first day of this month on.
 
-        With 0, AFA, the retail charge and service tax apply to any usage.
+        Earlier months of the running cycle keep theirs. With 0, AFA, the retail
+        charge and service tax apply to any usage.
         """
-        if not 0 <= value <= MAX_THRESHOLD_KWH:
+        if not 0 <= value <= MAX_THRESHOLD_KWH or value != int(value):
             raise ServiceValidationError(
-                f"The AFA threshold must be from 0 to {MAX_THRESHOLD_KWH} kWh"
+                "The AFA threshold must be a whole number "
+                f"from 0 to {MAX_THRESHOLD_KWH} kWh"
             )
         self.bring_up_to_date()
-        self._user_threshold = UserThreshold(value, dt_util.now().date().replace(day=1))
+        month = dt_util.now().date().replace(day=1)
+        if self._user_threshold is None:
+            self._user_threshold = UserThreshold(int(value), month)
+        else:
+            start = Cycle.from_dict(self._closed).start if self._closed else self._cycle.start
+            self._user_threshold = self._user_threshold.then(int(value), month).needed_from(start)
         _LOGGER.info("AFA threshold set to %g kWh", value)
         await self._save_monthly_data()
         await self.async_refresh()
@@ -2313,15 +2381,23 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         """Return a small text file. Nothing about the user or their system is sent."""
         # Its own session: the shared one could hold cookies of a TNB account.
         session = async_create_clientsession(
-            self.hass, auto_cleanup=False, cookie_jar=aiohttp.DummyCookieJar()
+            self.hass,
+            auto_cleanup=False,
+            cookie_jar=aiohttp.DummyCookieJar(),
+            # A small compressed reply could take hundreds of MB when unpacked.
+            auto_decompress=False,
         )
+        headers = {"User-Agent": "tnb-calculator", "Accept-Encoding": "identity"}
         try:
             async with (
                 asyncio.timeout(RATE_CHECK_TIMEOUT),
-                session.get(url, headers={"User-Agent": "tnb-calculator"}) as response,
+                session.get(url, headers=headers) as response,
             ):
                 if response.status != 200:
                     raise ValueError(f"HTTP status {response.status}")
+                encoding = response.headers.get("Content-Encoding", "identity")
+                if encoding.lower() != "identity":
+                    raise ValueError(f"unexpected Content-Encoding {encoding!r:.50}")
                 body = bytearray()
                 async for chunk in response.content.iter_chunked(8192):
                     body += chunk
@@ -2537,18 +2613,20 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         peak_kwh: Optional[float],
         cycle: Optional[Cycle],
         as_of: Optional[date],
+        rule_for: Optional[RuleFor],
     ) -> Tuple[Bill, Rates, float]:
         """Return the bill, the rates it used and the AFA rate on the bill date.
 
         The bill date is today unless given, and always within the cycle.
         """
         cycle = cycle or self._cycle
+        rule_for = rule_for or self.rule_for
         end = min(max(as_of or dt_util.now().date(), cycle.start), cycle.end)
         rates = self._rates()
         bill = calculate_bill(
-            import_kwh, export_kwh, cycle.start, end, self.rule_for, rates, peak_kwh
+            import_kwh, export_kwh, cycle.start, end, rule_for, rates, peak_kwh
         )
-        return bill, rates, self.rule_for(end).afa_rate
+        return bill, rates, rule_for(end).afa_rate
 
     def _calculate_tou_costs(
         self,
@@ -2557,11 +2635,12 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         export_total: float,
         cycle: Optional[Cycle] = None,
         as_of: Optional[date] = None,
+        rule_for: Optional[RuleFor] = None,
     ) -> Dict[str, Any]:
         """Calculate the ToU bill of a cycle's usage up to the bill date."""
         import_total = self._round_usage(import_peak + import_offpeak)
         bill, rates, afa_rate = self._calculate_costs(
-            import_total, export_total, import_peak, cycle, as_of
+            import_total, export_total, import_peak, cycle, as_of, rule_for
         )
         tier = 1 if import_total > rates.tier_kwh else 0
         peak_rate, offpeak_rate = rates.tou_peak[tier], rates.tou_offpeak[tier]
@@ -2607,10 +2686,13 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         export_kwh: float,
         cycle: Optional[Cycle] = None,
         as_of: Optional[date] = None,
+        rule_for: Optional[RuleFor] = None,
     ) -> Dict[str, Any]:
         """Calculate the general tariff bill of a cycle's usage up to the bill date."""
         import_kwh = self._round_usage(import_kwh)
-        bill, rates, _ = self._calculate_costs(import_kwh, export_kwh, None, cycle, as_of)
+        bill, rates, _ = self._calculate_costs(
+            import_kwh, export_kwh, None, cycle, as_of, rule_for
+        )
         
         return {
             "total_cost": bill.total,

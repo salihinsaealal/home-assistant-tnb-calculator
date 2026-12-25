@@ -9,7 +9,7 @@ stored data raises ValueError, so it is rejected as a whole.
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date, timedelta
 from typing import Any
 
@@ -67,10 +67,36 @@ class UserThreshold:
 
     value: float  # kWh; 0 means that the charges apply to any usage
     applies_from: date  # first of a month
+    earlier: tuple[UserThreshold, ...] = ()  # replaced by later ones, oldest first
+
+    def then(self, value: float, applies_from: date) -> UserThreshold:
+        """Return a new value that leaves the days before it as they are."""
+        values = (*self.earlier, replace(self, earlier=()))
+        return UserThreshold(
+            value,
+            applies_from,
+            tuple(old for old in values if old.applies_from < applies_from),
+        )
+
+    def on(self, day: date) -> UserThreshold | None:
+        """Return the value in force on a day, if any."""
+        values = [old for old in (*self.earlier, self) if old.applies_from <= day]
+        return max(values, key=lambda old: old.applies_from, default=None)
+
+    def needed_from(self, day: date) -> UserThreshold:
+        """Forget earlier values that no day from `day` on uses."""
+        first = self.on(day)
+        start = first.applies_from if first else day
+        return replace(
+            self, earlier=tuple(old for old in self.earlier if old.applies_from >= start)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Return the JSON form used in storage."""
-        return {"value": self.value, "applies_from": self.applies_from.isoformat()}
+        data = {"value": self.value, "applies_from": self.applies_from.isoformat()}
+        if self.earlier:
+            data["earlier"] = [old.to_dict() for old in self.earlier]
+        return data
 
     @classmethod
     def from_dict(cls, data: Any) -> UserThreshold:
@@ -79,7 +105,10 @@ class UserThreshold:
         applies_from = _date(_field(data, "applies_from"))
         if applies_from.day != 1:
             raise ValueError(f"Not the first of a month: {applies_from}")
-        return cls(value, applies_from)
+        earlier = data.get("earlier", [])
+        if not isinstance(earlier, list):
+            raise ValueError("earlier is not a list")
+        return cls(value, applies_from, tuple(cls.from_dict(old) for old in earlier))
 
 
 @dataclass(frozen=True)
@@ -321,11 +350,15 @@ def merge(
 
     With keep_later_period, `newer` may be an out-of-date copy: if its period
     starts before the older one's, or on the same day and ends before it, only
-    periods not known yet are taken from it.
+    periods not known yet are taken from it. The same if it has the same dates
+    and is just the built-in period, while the older one's thresholds differ.
     """
-    if keep_later_period and (newer.protection.start, newer.protection.end) < (
-        older.protection.start,
-        older.protection.end,
+    old_dates = (older.protection.start, older.protection.end)
+    new_dates = (newer.protection.start, newer.protection.end)
+    if keep_later_period and (
+        new_dates < old_dates
+        or new_dates == old_dates
+        and newer.protection == BUILT_IN.protection != older.protection
     ):
         known = {period.start for period in (older.protection, *older.past)}
         missing = tuple(
@@ -375,7 +408,8 @@ def threshold_for(
         built_in,
     )
     automatic = _value_on(day, protection)
-    if user is not None and day >= user.applies_from:
+    user = user.on(day) if user is not None else None
+    if user is not None:
         return Threshold(user.value, "manual", True, user.applies_from, automatic)
 
     from_tnb = protection != built_in and (
