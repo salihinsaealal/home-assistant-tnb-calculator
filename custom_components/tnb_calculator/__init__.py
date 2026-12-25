@@ -153,6 +153,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 calculated_cost = coordinator.data.get("total_cost_non_tou", 0.0)
             
             # Store actual bill amount for historical tracking
+            coordinator.bring_up_to_date()
             if month is not None and year is not None:
                 month_key = f"{year}-{month:02d}"
                 if month_key in coordinator._historical_months:
@@ -409,6 +410,7 @@ Monthly Export: {coordinator.data.get('export_energy', 0):.2f} kWh
             actual_cost = call.data["actual_cost"]
             month = call.data.get("month")
             year = call.data.get("year")
+            coordinator.bring_up_to_date()
             
             if month is not None and year is not None:
                 # Update a specific historical month
@@ -504,7 +506,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _LOGGER.debug("Unregistered tariff webhook: %s", webhook_id)
         
         if "coordinator" in entry_data:
-            entry_data["coordinator"].remove_notices()
+            entry_data["coordinator"].stop()
 
         hass.data[DOMAIN].pop(entry.entry_id)
 

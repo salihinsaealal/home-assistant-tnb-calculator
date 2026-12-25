@@ -3,7 +3,8 @@ import asyncio
 import copy
 import logging
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlsplit
@@ -96,6 +97,7 @@ STORAGE_KEY = "tnb_calculator_monthly_data"
 HOLIDAY_RETRY_DELAY = timedelta(hours=1)
 
 METERS = ("import", "export")
+USAGE_KEYS = ("total_kwh", "peak_kwh", "offpeak_kwh", "export_kwh")  # in a history entry
 # (peak, off-peak) kWh by meter and local day
 Shares = Dict[str, Dict[date, Tuple[float, float]]]
 # After a longer time than this the clock is probably wrong, so the cycles
@@ -120,6 +122,13 @@ def _is_number(value: Any) -> bool:
         isinstance(value, (int, float))
         and not isinstance(value, bool)
         and math.isfinite(value)
+    )
+
+
+def _is_usage(entry: Any) -> bool:
+    """Whether the kWh of a history entry can be calculated with."""
+    return isinstance(entry, dict) and all(
+        _is_number(entry.get(key, 0.0)) for key in USAGE_KEYS
     )
 
 
@@ -292,7 +301,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._meters: Dict[str, MeterState] = {}
         # The cycle that closed last, which late energy can still change:
         # Cycle.to_dict() with "key" (its history entry), "nem_added" (its share
-        # of the NEM balance) and "nem_locked" (the user has set the balance since).
+        # of the NEM balance), "nem_locked" (the user has set the balance since)
+        # and "tou" (it was billed on the ToU tariff).
         self._closed: Optional[Dict[str, Any]] = None
         self._published: Published = BUILT_IN
         self._published_at: Optional[str] = None
@@ -303,6 +313,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._afa_url: Optional[str] = None
 
         self._saved_data: Optional[Dict[str, Any]] = None  # what the file holds
+        self._stopped = False  # the entry was unloaded
         self._holiday_fetch_failed_at: Optional[datetime] = None
 
     async def _load_monthly_data(self, force_reload: bool = False) -> None:
@@ -398,6 +409,9 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             
             # Load historical data
             self._historical_months = stored_data.get("historical_months", {})
+            if not isinstance(self._historical_months, dict):
+                _LOGGER.warning("Ignoring stored history that is not an object")
+                self._historical_months = {}
             
             # Load persistent NEM credit balance
             self._nem_credit_balance_kwh = stored_data.get("nem_credit_balance_kwh", 0.0)
@@ -405,7 +419,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             # Migration: Add billing_start_day to historical months
             migrated_count = 0
             for month_key, month_data in self._historical_months.items():
-                if "billing_start_day" not in month_data:
+                if isinstance(month_data, dict) and "billing_start_day" not in month_data:
                     month_data["billing_start_day"] = 1
                     migrated_count += 1
             
@@ -497,6 +511,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 not isinstance(data["key"], str)
                 or not _is_number(data["nem_added"])
                 or not isinstance(data["nem_locked"], bool)
+                or not isinstance(data.get("tou", False), bool)
             ):
                 raise ValueError("unusable values")
             return data
@@ -570,7 +585,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
 
     async def _save_monthly_data(self, only_changes: bool = False) -> None:
         """Save all data to storage; with only_changes, not if the file has it already."""
-        if not hasattr(self, "_monthly_data"):
+        # After an unload the file belongs to the next coordinator.
+        if self._stopped or not hasattr(self, "_monthly_data"):
             return
         storage_data = self._storage_data()
         if only_changes and storage_data == self._saved_data:
@@ -707,6 +723,9 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             if self._tou_enabled:
                 # Fetch holidays daily
                 await self._fetch_holidays_if_needed(now)
+            if self._stopped:
+                # Unloaded during the fetches above. The next load counts the energy.
+                return self.data or {}
             now = dt_util.now()  # the fetches above can take a while
             if self._tou_enabled:
                 is_holiday = await self._is_holiday(now)
@@ -961,6 +980,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             _LOGGER.error("Monthly data not available. Cannot set energy values.")
             raise ValueError("Monthly data not initialized. Please wait for integration to fully load.")
         
+        self.bring_up_to_date()
         import_total = call.data["import_total"]
         distribution = call.data.get("distribution", "proportional")
         
@@ -1071,6 +1091,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             _LOGGER.error("Monthly data not available. Cannot adjust import energy values.")
             raise ValueError("Monthly data not initialized. Please wait for integration to fully load.")
         
+        self.bring_up_to_date()
         import_adj = call.data["import_adjustment"]
         distribution = call.data.get("distribution", "proportional")
         
@@ -1159,6 +1180,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             _LOGGER.error("Monthly data not available. Cannot adjust export energy values.")
             raise ValueError("Monthly data not initialized. Please wait for integration to fully load.")
         
+        self.bring_up_to_date()
         export_adj = call.data["export_adjustment"]
         
         # Apply adjustment
@@ -1190,6 +1212,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             _LOGGER.error("Monthly data not available. Cannot set export values.")
             raise ValueError("Monthly data not initialized. Please wait for integration to fully load.")
         
+        self.bring_up_to_date()
         export_total = call.data["export_total"]
         
         # Get sensor reading for baseline calculation
@@ -1644,8 +1667,40 @@ class TNBDataCoordinator(DataUpdateCoordinator):
     # are always saved together.
     # =========================================================================
 
+    def bring_up_to_date(self) -> None:
+        """Count up to now, and close a finished cycle, before the user changes a value.
+
+        Otherwise a change between the end of a cycle and the next update would
+        go to the old cycle.
+        """
+        self._take_readings(dt_util.now())
+
+    @contextmanager
+    def _all_or_nothing(self) -> Iterator[None]:
+        """Undo every change if booking energy fails, so that the next update counts it."""
+        names = (
+            "_meters", "_monthly_data", "_daily_data", "_historical_months",
+            "_cycle", "_closed", "_nem_credit_balance_kwh",
+        )
+        before = {
+            name: copy.deepcopy(getattr(self, name)) for name in names if hasattr(self, name)
+        }
+        try:
+            yield
+        except Exception:
+            for name in names:
+                if name in before:
+                    setattr(self, name, before[name])
+                elif hasattr(self, name):
+                    delattr(self, name)
+            raise
+
     def _take_readings(self, now: datetime) -> None:
         """Read each meter, and add its new energy to the days and cycles it was used in."""
+        with self._all_or_nothing():
+            self._count_readings(now)
+
+    def _count_readings(self, now: datetime) -> None:
         before = dict(self._meters)
         shares: Shares = {}
         units: Dict[str, Optional[str]] = {}
@@ -1662,9 +1717,10 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             if reading is None:
                 continue
             if meter is None:
-                # The 4.5.0 fields can only be judged once the unit is known.
-                # Without a unit, the reading is taken as kWh and becomes the baseline.
-                meter = migrate(getattr(self, "_monthly_data", {}), prefix, entity_id, unit)
+                # The 4.5.0 fields can only be judged once the meter reports its unit.
+                # One without a unit is taken as kWh, as 4.5.0 did.
+                month = getattr(self, "_monthly_data", {})
+                meter = migrate(month, prefix, entity_id, unit or "kWh")
             self._meters[prefix], spans = step(meter, reading, now)
             shares[prefix] = self._share_out(spans)
             units[prefix] = unit
@@ -1747,6 +1803,14 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         Only the cycle that has just closed can still change. It takes the
         shares of all days before the current cycle.
         """
+        if self._closed and not _is_usage(
+            self._historical_months.get(self._closed["key"], {})
+        ):
+            _LOGGER.warning(
+                "The history entry %s is damaged, so late energy goes to the current cycle",
+                self._closed["key"],
+            )
+            self._closed = None
         older: Dict[str, Tuple[float, float]] = {}
         current: Dict[str, Tuple[float, float]] = {}
         for prefix, days in shares.items():
@@ -1778,9 +1842,11 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         split = usage["peak_kwh"] + usage["offpeak_kwh"]
         return usage["total_kwh"] < 0.05 or abs(usage["total_kwh"] - split) < 0.05
 
-    def _bill_of(self, cycle: Cycle, usage: Dict[str, Any]) -> Dict[str, float]:
-        """Return the cost and NEM excess of a whole cycle, for its history entry."""
-        if self._is_split(usage):
+    def _history_entry(
+        self, cycle: Cycle, usage: Dict[str, float], tou: bool, actual_cost: Optional[float]
+    ) -> Dict[str, Any]:
+        """Bill a whole cycle and return its history entry."""
+        if tou:
             costs = self._calculate_tou_costs(
                 usage["peak_kwh"], usage["offpeak_kwh"], usage["export_kwh"],
                 cycle=cycle, as_of=cycle.end,
@@ -1790,48 +1856,61 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 usage["total_kwh"], usage["export_kwh"], cycle=cycle, as_of=cycle.end
             )
         return {
+            **usage,
             "total_cost": costs["total_cost"],
             "nem_excess_kwh": costs["nem_excess_kwh"],
-        }
-
-    def _history_entry(
-        self, cycle: Cycle, usage: Dict[str, float], actual_cost: Optional[float] = None
-    ) -> Dict[str, Any]:
-        """Return the history entry of a cycle."""
-        return {
-            **usage,
-            **self._bill_of(cycle, usage),
             "actual_cost": actual_cost,
             "billing_start_day": cycle.active_day,
             "start": cycle.start.isoformat(),
             "end": cycle.end.isoformat(),
         }
 
+    def _history_key(self, cycle: Cycle) -> str:
+        """Return the key of a cycle's own history entry, or else a free one.
+
+        Two cycles can start in one month after the billing day is changed. The
+        same cycle can close twice if the clock was wrong in between.
+        """
+        start = cycle.start.isoformat()
+        key, number = start[:7], 1
+        while key in self._historical_months:
+            entry = self._historical_months[key]
+            if (
+                _is_usage(entry)
+                and _is_number(entry.get("nem_excess_kwh"))
+                and (entry.get("start"), entry.get("end")) == (start, cycle.end.isoformat())
+            ):
+                break
+            key = start if number == 1 else f"{start}-{number}"
+            number += 1
+        return key
+
     def _close_cycle(self, keep_empty: bool = True) -> None:
         """Archive the current cycle and carry its NEM excess over."""
         cycle, month = self._cycle, self._monthly_data
-        entry = self._history_entry(
-            cycle,
-            {
-                "total_kwh": month.get("import_total", 0.0),
-                "peak_kwh": month.get("import_peak", 0.0),
-                "offpeak_kwh": month.get("import_offpeak", 0.0),
-                "export_kwh": month.get("export_total", 0.0),
-            },
-            month.get("actual_cost"),
-        )
+        key = self._history_key(cycle)
+        old = self._historical_months.get(key, {})  # part of this cycle, if any
+        usage = {
+            "total_kwh": month.get("import_total", 0.0) + old.get("total_kwh", 0.0),
+            "peak_kwh": month.get("import_peak", 0.0) + old.get("peak_kwh", 0.0),
+            "offpeak_kwh": month.get("import_offpeak", 0.0) + old.get("offpeak_kwh", 0.0),
+            "export_kwh": month.get("export_total", 0.0) + old.get("export_kwh", 0.0),
+        }
+        actual_cost = month.get("actual_cost")
+        if actual_cost is None:
+            actual_cost = old.get("actual_cost")
+        tou = self._is_split(usage)
+        entry = self._history_entry(cycle, usage, tou, actual_cost)
         excess = entry["nem_excess_kwh"]
-        self._nem_credit_balance_kwh += excess
-
-        # Two cycles can start in one month after the billing day is changed.
-        key = f"{cycle.start:%Y-%m}"
-        if key in self._historical_months:
-            key = cycle.start.isoformat()
+        self._nem_credit_balance_kwh = max(
+            0.0, self._nem_credit_balance_kwh + excess - old.get("nem_excess_kwh", 0.0)
+        )
         self._closed = {
             **cycle.to_dict(),
             "key": key,
             "nem_added": excess,
             "nem_locked": False,
+            "tou": tou,
         }
         # A cycle that passed while Home Assistant was off, without any usage
         # found, is not stored: empty months would push real ones out.
@@ -1847,26 +1926,24 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         closed = self._closed
         cycle = Cycle.from_dict(closed)
         old = self._historical_months.get(closed["key"], {})
-        usage = {
-            key: old.get(key, 0.0)
-            for key in ("total_kwh", "peak_kwh", "offpeak_kwh", "export_kwh")
-        }
-        split = self._is_split(usage)
+        usage = {key: old.get(key, 0.0) for key in USAGE_KEYS}
+        # The tariff it closed on, also if the user has changed it since.
+        tou = closed.get("tou", self._is_split(usage))
         peak, offpeak = energy.get("import", (0.0, 0.0))
         usage["total_kwh"] += peak + offpeak
-        if split:
+        if tou:
             usage["peak_kwh"] += peak
             usage["offpeak_kwh"] += offpeak
         usage["export_kwh"] += sum(energy.get("export", (0.0, 0.0)))
 
-        entry = {**old, **self._history_entry(cycle, usage, old.get("actual_cost"))}
+        entry = {**old, **self._history_entry(cycle, usage, tou, old.get("actual_cost"))}
         self._store_history(closed["key"], entry)
         excess = entry["nem_excess_kwh"]
         if not closed["nem_locked"]:
             self._nem_credit_balance_kwh = max(
                 0.0, self._nem_credit_balance_kwh + excess - closed["nem_added"]
             )
-        self._closed = {**closed, "nem_added": excess}
+        self._closed = {**closed, "nem_added": excess, "tou": tou}
         _LOGGER.info(
             "Added late energy to the billing cycle %s to %s: now %.2f kWh, RM %.2f",
             cycle.start, cycle.end, entry["total_kwh"], entry["total_cost"],
@@ -1880,6 +1957,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
 
     async def async_calibrate_nem_balance(self, balance_kwh: float) -> None:
         """Set the NEM balance. Late energy of the closed cycle no longer changes it."""
+        self.bring_up_to_date()
         self._nem_credit_balance_kwh = balance_kwh
         if self._closed:
             self._closed = {**self._closed, "nem_locked": True}
@@ -1981,6 +2059,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
 
     def _update_notices(self) -> None:
         """Make the repair notices match the pending jumps."""
+        if self._stopped:
+            return
         for meter in METERS:
             issue_id = f"pending_jump_{self._entry_id}_{meter}"
             pending = self.pending_jump(meter)
@@ -1998,8 +2078,14 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 translation_placeholders=self.jump_placeholders(meter, pending),
             )
 
-    def remove_notices(self) -> None:
-        """Remove the repair notices: nothing can answer them after an unload."""
+    def stop(self) -> None:
+        """End the work of this coordinator when its entry is unloaded.
+
+        An update or service call that still runs saves nothing more, because
+        the next coordinator may already use the file. The repair notices go,
+        because nothing could answer them.
+        """
+        self._stopped = True
         for meter in METERS:
             ir.async_delete_issue(
                 self.hass, DOMAIN, f"pending_jump_{self._entry_id}_{meter}"
@@ -2010,9 +2096,12 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         pending = self.pending_jump(meter)
         if pending is None:
             return False
-        self._meters[meter], span = resolve(self._meters[meter], count)
-        self._add_usage(dt_util.now(), {meter: self._share_out([span] if span else [])})
-        self._write_450_spike_fields()
+        with self._all_or_nothing():
+            self._meters[meter], span = resolve(self._meters[meter], count)
+            self._add_usage(
+                dt_util.now(), {meter: self._share_out([span] if span else [])}
+            )
+            self._write_450_spike_fields()
         self._update_notices()
         _LOGGER.info(
             "The jump of %.3f kWh on the %s meter was %s",
@@ -2261,11 +2350,11 @@ class TNBDataCoordinator(DataUpdateCoordinator):
     
     async def _is_holiday(self, timestamp: datetime) -> bool:
         """Check if the date is a holiday using cached data."""
-        return self._is_holiday_date(timestamp.date())
+        return bool(self._api_key) and self._is_holiday_date(timestamp.date())
 
     def _is_holiday_date(self, day: date) -> bool:
         """Check a date in the cache, which holds this year and the previous one."""
-        return self._tou_enabled and self._holiday_cache.get(day.isoformat(), False)
+        return self._holiday_cache.get(day.isoformat(), False)
 
     def _calculate_costs(
         self,
@@ -2403,8 +2492,12 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         }
         
         # History: average of the last 3 months (or fewer if not available)
-        if len(self._historical_months) >= 2:
-            recent_months = list(self._historical_months.values())[-3:]
+        history = [
+            month for month in self._historical_months.values()
+            if _is_usage(month) and "total_kwh" in month
+        ]
+        if len(history) >= 2:
+            recent_months = history[-3:]
             total_kwh = sum(m["total_kwh"] for m in recent_months)
             avg_historical_kwh = total_kwh / len(recent_months)
             hist_export = sum(m.get("export_kwh", 0) for m in recent_months) / len(recent_months)
@@ -2442,7 +2535,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             predictions["predicted_monthly_cost"] = self._round_currency(hybrid_prediction)
             
             # Set confidence level
-            months_count = len(self._historical_months)
+            months_count = len(history)
             predictions["prediction_confidence"] = "High" if months_count >= 3 else "Medium"
             
             # Populate prediction method sensor
