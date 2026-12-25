@@ -88,7 +88,7 @@ BASE_SENSOR_TYPES = {
         "name": "Net Energy",
         "unit": "kWh",
         "device_class": "energy",
-        "state_class": "total_increasing",
+        "state_class": "total",  # Goes negative when exporting more than importing
         "entity_category": None,  # Main entity
     },
     "nem_excess_kwh": {

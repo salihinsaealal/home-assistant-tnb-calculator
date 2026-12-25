@@ -2,6 +2,7 @@
 import asyncio
 import calendar
 import logging
+import math
 from datetime import datetime, time, timedelta
 from typing import Any, Dict, Optional, Tuple, Union
 
@@ -502,8 +503,19 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 self._daily_data = self._create_day_bucket(now)
                 await self._save_monthly_data()
 
-            import_delta = self._compute_delta(import_total, "import_last")
-            export_delta = self._compute_delta(export_total, "export_last")
+            # Skip sensors without a reading: _get_entity_state() returns 0.0 for
+            # them, which would look like a meter reset.
+            previous_monthly_data = dict(self._monthly_data)
+            import_delta = (
+                self._compute_delta(import_total, "import_last")
+                if self._has_reading(self._import_entity)
+                else 0.0
+            )
+            export_delta = (
+                self._compute_delta(export_total, "export_last")
+                if self._has_reading(self._export_entity)
+                else 0.0
+            )
 
             is_holiday = False
             if self._tou_enabled:
@@ -521,7 +533,9 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             else:
                 last_update_ts = now
 
-            data_changed = False
+            # Baselines and rejection counters must be saved even when no energy is
+            # added, because the next refresh reloads them from storage.
+            data_changed = self._monthly_data != previous_monthly_data
             if import_delta > 0:
                 # Update monthly totals (unchanged logic)
                 self._monthly_data["import_total"] += import_delta
@@ -1511,6 +1525,16 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             if not is_optional:
                 self._add_validation_error(source, f"entity '{entity_id}' reported non-numeric state '{state.state}'")
             return 0.0
+
+    def _has_reading(self, entity_id: Optional[str]) -> bool:
+        """Return True if the entity currently reports a finite number."""
+        state = self.hass.states.get(entity_id) if entity_id else None
+        if state is None:
+            return False
+        try:
+            return math.isfinite(float(state.state))
+        except (ValueError, TypeError):
+            return False
 
     def _get_tariff_rate(self, key: str, default: float) -> float:
         """Get tariff rate from overrides or return default.
