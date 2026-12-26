@@ -37,7 +37,7 @@ sections:
             name: Savings at Ideal
             icon: mdi:piggy-bank
           - entity: sensor.tnb_calculator_afa_optimization_savings
-            name: AFA 600kWh Savings
+            name: AFA Threshold Savings
             icon: mdi:cash-refund
           - entity: sensor.tnb_calculator_afa_explanation
             name: AFA Zone

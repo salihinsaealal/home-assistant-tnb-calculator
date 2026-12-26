@@ -40,29 +40,35 @@ This guide helps you fix common problems with the TNB Calculator integration.
 - Look at the sensor's last_update time
 
 ### Sudden Spikes or Energy Meter Resets
-The integration automatically protects against data corruption from sensor anomalies:
+The integration reads your meter every 5 minutes and checks each rise.
 
-**Spike Detection**
-- Filters out unrealistic sudden increases (> 10 kWh per 5 minutes)
-- Prevents data corruption from sensor glitches
-- Readings exceeding the threshold are ignored
-- Check logs for warnings: "Spike detected for..."
+**Outages**
+- When your meter comes back, the energy used meanwhile is added and spread over the time it was away
 
-**Meter Resets**
-- Automatically detected when current value < previous value
-- Integration treats the new reading as the delta
-- Check logs for warnings: "Meter reset detected for..."
+**Impossible jumps**
+- A rise is impossible if it is more than 10 kWh, plus 15 kWh for each hour since the meter reading last changed, or more than 1,000 kWh
+- The jump is set aside, not added. Later usage keeps counting
+- If the meter goes back to its old reading, the jump is dropped
+- If it stays for about 10 minutes, a notice appears in Settings > Repairs:
+  - **Count it**: the energy was really used. It is added to your usage
+  - **Ignore it**: it was a glitch. Only this jump is left out. The "Accept Spike Reading" button does the same for all waiting jumps
+- `sensor.tnb_calculator_spike_detected` is `on` while a jump is waiting
 
-**What to do**
-- Warnings in logs mean your data is protected
-- The integration will resume normal tracking when sensor stabilizes
-- No action needed - protection is automatic
-- If you consistently see spike warnings, check your energy sensor hardware
+**Meter resets and drops**
+- A lower reading adds nothing at first. If it stays low for 3 readings (about 10 minutes), it is accepted as a reset, and counting goes on from the lower value
+- If the meter jumps back to its old level within 24 hours, it is treated as a glitch, and the old total is not counted a second time
+
+**New meter**
+- Choose it in Configure. Do not delete the integration. Answer any open jump notice first
+
+**Totals that were frozen before 4.5.1**
+- If your totals were frozen, the update usually counts the missed usage itself, or asks you in Settings > Repairs. Compare your total with your meter before you add anything by hand.
 
 ### Wrong Cost Calculations
-- Verify you selected the correct tariff type (ToU vs non-ToU)
-- Check if your energy values are in kWh
-- Make sure the billing cycle is correct
+- Check which tariff you are on: ToU is used when a Calendarific API key is set, otherwise the general (non-ToU) tariff
+- Check that your meter reports in kWh, Wh or MWh
+- Check that the billing start day and the AFA Threshold match your bill
+- If you set your own AFA rate, keep the Auto Fetch Tariffs switch off. Turn it off before you set the rate, because turning it off clears the rate
 
 ### ToU Specific Issues
 
@@ -92,13 +98,12 @@ The integration automatically protects against data corruption from sensor anoma
 ## Performance Issues
 
 ### Slow Updates
-- The integration updates every 5 minutes by default
+- The integration updates every 5 minutes
 - Check your Home Assistant performance
 - Make sure your energy sensors update quickly
 
 ### High CPU Usage
 - Check if you have many energy sensors
-- Try reducing the update interval
 - Make sure Calendarific API is responding quickly
 
 ## Logs and Debugging
@@ -120,10 +125,11 @@ logger:
 
 ### Common Log Messages
 - "Error updating TNB data" - Check your energy sensors
-- "Failed to fetch holiday data" - Check API key and internet
-- "Invalid API key" - Get a new key from Calendarific
-- "Spike detected" - Unrealistic reading filtered (data protected)
-- "Meter reset detected" - Negative delta handled automatically
+- "Failed to fetch holidays" or "Error fetching holidays" - Check API key and internet
+- "Validation warning" - Check the sensor named in the message
+- "The import meter jumped from ... is set aside" (or "export meter") - See Settings > Repairs
+- "The import meter was reset from ..." (or "export meter") - A lower reading was accepted as a meter reset (shown when info or debug logging is on)
+- "Calendarific API key is invalid" (in the setup or Configure form) - Get a new key from Calendarific
 
 ## Getting Help
 
@@ -134,6 +140,8 @@ If you can't fix the problem:
 4. Provide error logs when asking for help
 
 ## Reset and Reinstall
+
+Your totals and history are kept when you remove and add the integration again with the same import meter. To clear them, run `tnb_calculator.reset_storage` with `confirm: RESET`.
 
 If nothing works:
 1. Remove the integration from Home Assistant

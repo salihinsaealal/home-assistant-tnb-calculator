@@ -34,7 +34,7 @@ So some bills go down and some go up. Closed months are not recalculated.
 
 - **Right usage limit** — AFA, the RM10 retail charge and service tax apply only above 800 kWh until 31 December 2026. After that 600 kWh is used, but **the limit for 2027 is not confirmed**. See it or change it with the new `number.tnb_calculator_afa_threshold`.
 - **Right AFA rate every month** — Rates are built in, and TNB's public rate file is read once a day. No user data is sent.
-- **Outages and restarts** — They no longer freeze your totals or add false energy. Impossible jumps now appear in Settings > Repairs, where you choose **Count it** or **Ignore it**.
+- **Outages and restarts** — They no longer freeze your totals. Impossible jumps are not added by themselves: they appear in Settings > Repairs, where you choose **Count it** or **Ignore it**. If your totals were frozen, the update usually counts the missed usage itself, or asks you in Settings > Repairs. Compare your total with your meter before you add anything by hand.
 - **New meter?** — Choose it in Configure and keep all your data. Do not delete the entry. Answer any open jump notice first.
 - **Configure works again** — You can also clear the export meter or the Calendarific key, and a new billing day no longer resets your totals.
 
@@ -42,7 +42,7 @@ So some bills go down and some go up. Closed months are not recalculated.
 
 - Home Assistant 2024.12 or newer is required.
 - Meters in Wh or MWh start counting again from the present reading. Correct old totals with `set_import_energy_values`.
-- An AFA rate that you set yourself, or fetch from your own server, still wins over TNB's. Run `reset_tariff_rates` to follow TNB automatically.
+- An AFA rate that you set yourself, or fetch from your own server, wins over TNB's only while the **Auto Fetch Tariffs** switch is off. To keep your own rate, turn the switch off first (turning it off clears the rate), then set or fetch it. To follow TNB automatically, run `reset_tariff_rates`.
 - Solar credit has not been checked against a real solar bill.
 
 All changes are in the [changelog](CHANGELOG.md).
@@ -384,7 +384,7 @@ The sensors show the new values at once.
 
 You normally do not need these. TNB's monthly AFA rates and usage limit are used automatically.
 
-- `tnb_calculator.set_afa_rate` - use your own AFA rate for every month, until you reset it
+- `tnb_calculator.set_afa_rate` - use your own AFA rate for every month, until you reset it. Turn the **Auto Fetch Tariffs** switch off **before** you set it (turning it off clears the rate) and leave it off, or TNB's rate takes over again
 - `tnb_calculator.reset_tariff_rates` - go back to TNB's rates and limit. This clears an AFA rate, fetched rates or an AFA threshold that you set
 
 ### Reset Storage
@@ -633,19 +633,20 @@ action:
 ```
 
 #### Monthly Bill Summary
+Sends the bill late on the last day of your billing cycle, when **Days Until Reset** is 0.
 ```yaml
 alias: Monthly Electricity Summary
 trigger:
   - platform: time
-    at: "23:59:59"
+    at: "23:55:00"
 condition:
   - condition: template
-    value_template: "{{ now().day == 1 }}"
+    value_template: "{{ states('sensor.tnb_calculator_days_until_reset') | int(-1) == 0 }}"
 action:
   - service: notify.notify
     data:
       message: >
-        Last month's electricity bill: RM{{ states('sensor.tnb_calculator_total_cost_tou') }}
+        This billing cycle's electricity bill: RM{{ states('sensor.tnb_calculator_monthly_bill') }}
         Total usage: {{ states('sensor.tnb_calculator_import_energy') }} kWh
         AFA zone: {{ states('sensor.tnb_calculator_afa_explanation') }}
 ```
@@ -662,7 +663,7 @@ action:
 - For ToU users, verify your Calendarific API key is working
 - Check if your energy sensors report in kWh, Wh or MWh
 - Check that the AFA Threshold and your billing start day match your bill
-- If you set the AFA rate yourself, it is used until you run `reset_tariff_rates`
+- If you set the AFA rate yourself, it is used until you run `reset_tariff_rates`, but only while the **Auto Fetch Tariffs** switch is off. With the switch on, TNB's rate takes over again. Turn the switch off first, then set your rate
 
 ### Sudden Spikes or Meter Resets
 - **Outages**: When your meter comes back, the energy used meanwhile is added and spread over the time it was away

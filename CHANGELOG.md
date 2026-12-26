@@ -21,8 +21,13 @@ again with the new rules. Months that are already closed are not.
 - **Meters in Wh or MWh:** counting starts again from the present reading, because 4.5.0 did not
   convert these units. Totals recorded so far are not corrected. You can correct the current cycle
   with `set_import_energy_values` (and `set_export_energy_values` for solar).
-- **Set the AFA rate yourself, or fetch it from your own server?** That rate still wins over TNB's.
-  Run `reset_tariff_rates` once, and stop any automation that sets it, to follow TNB automatically.
+- **Set the AFA rate yourself, or fetch it from your own server?** That rate wins over TNB's only
+  while the **Auto Fetch Tariffs** switch is off. With the switch on, TNB's rate takes over again at
+  the next restart, reload or weekly refresh.
+  - To keep your own rate: turn the switch off **first** (turning it off clears the rate), then set
+    or fetch your rate, and leave the switch off.
+  - To follow TNB automatically: run `reset_tariff_rates` once, and stop any automation that sets
+    the rate.
 
 ### Fixed
 - **AFA, the RM10 retail charge and service tax start at the right usage.** TNB's limit is 800 kWh
@@ -36,8 +41,9 @@ again with the new rules. Months that are already closed are not.
 - **Solar credit** uses the same energy rate as your import, so the higher one above 1,500 kWh.
   This rule has not been checked against a real solar bill. If yours differs, please open an issue.
 - **Totals no longer freeze after a restart** (#8). Outages, restarts and meter glitches do not stop
-  recording or add false energy. If your totals were frozen, counting starts again after the update,
-  but usage missed before it may have to be added with `adjust_import_energy_values`.
+  recording, and an impossible jump is not added unless you choose to count it. If your totals were
+  frozen, the update usually counts the missed usage itself, or asks you in Settings > Repairs.
+  Compare your total with your meter before you add anything by hand.
 - **Monthly peak and off-peak** now follow when the energy was used, not when the reading arrived.
 - **Today's figures** leave out yesterday's part of a gap that ran past midnight.
 - **Configure opens again** on current Home Assistant (#7). The export meter and the Calendarific key
@@ -64,7 +70,8 @@ again with the new rules. Months that are already closed are not.
 - **Impossible jumps** now appear in Settings > Repairs, with **Count it** and **Ignore it**, instead
   of as a notification. Later usage keeps counting while you decide. The "Accept Spike Reading"
   button does the same as Ignore it.
-- **High Usage Alert** turns on 50 kWh below the limit (750 kWh now). Usage Tier and the savings
+- **High Usage Alert** turns on 50 kWh below the limit (750 kWh until
+  31 December 2026). Usage Tier and the savings
   advice also follow the limit.
 - **Billing Start Day** is changed in Configure. The entity only shows it, and is now under Diagnostics.
 - **Units:** only meters in kWh, Wh or MWh can be chosen. Others, such as GWh and MJ, are refused.

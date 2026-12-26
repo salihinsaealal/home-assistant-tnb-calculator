@@ -30,7 +30,7 @@ A Home Assistant integration to calculate your TNB (Tenaga Nasional Berhad) elec
 
 - **Right usage limit** — AFA, the RM10 retail charge and service tax apply only above 800 kWh until 31 December 2026. After that 600 kWh is used, but the limit for 2027 is not confirmed.
 - **Right AFA rate every month** — Built in, and checked daily against TNB's public rate file. No user data is sent.
-- **Outages and restarts** — They no longer freeze totals or add false energy. Impossible jumps appear in Settings > Repairs.
+- **Outages and restarts** — They no longer freeze totals. Impossible jumps are not added by themselves: they appear in Settings > Repairs. If your totals were frozen, the update usually counts the missed usage itself, or asks you in Settings > Repairs. Compare your total with your meter before you add anything by hand.
 - **New meter?** — Choose it in Configure and keep your data. Do not delete the entry. Answer any open jump notice first.
 - **Configure works again** on current Home Assistant.
 
@@ -82,7 +82,7 @@ A Home Assistant integration to calculate your TNB (Tenaga Nasional Berhad) elec
 
 You normally do not need this. TNB's Automatic Fuel Adjustment (AFA) rates are built in, and the integration checks TNB's public rate file every day.
 
-If you prefer your own server, its rate is used instead of TNB's until you run `reset_tariff_rates`:
+If you prefer your own server, first turn the **Auto Fetch Tariffs** switch off (turning it off clears any rate you set), then fetch from your server, and leave the switch off. Its rate is then used instead of TNB's until you run `reset_tariff_rates`:
 
 - **External scraper service** (FastAPI + Playwright) in `tnb-afa-scraper/`
 - **Automation blueprint** in `blueprints/automation/tnb_calculator/auto_update_afa_rate.yaml`

@@ -232,6 +232,9 @@ set_afa_rate:
     📝 Note: You normally do not need this. TNB's monthly rates are built in and checked every day.
     A rate you set is used for every month until you run `reset_tariff_rates`.
     
+    ⚠️ Turn the Auto Fetch Tariffs switch off BEFORE you set the rate (turning it off clears the
+    rate) and leave it off. With the switch on, TNB's rate takes over again.
+    
     Example: afa_rate: 0.0891
   fields:
     afa_rate:
@@ -255,7 +258,8 @@ set_afa_rate:
 reset_tariff_rates:
   name: Reset All Tariff Rates
   description: |
-    Reset ALL tariff rate overrides back to hardcoded default values.
+    Reset ALL tariff rate overrides back to the defaults: TNB's AFA rate and limit, and the
+    built-in values for the other rates.
     
     This will clear any custom or API-fetched rates and revert to defaults.
     
@@ -298,6 +302,9 @@ fetch_afa_rate:
     
     📡 You only need this for your own rate server. TNB's monthly rates are built in and checked
     every day. A rate from your own server is used instead of them, until you run `reset_tariff_rates`.
+    
+    ⚠️ Turn the Auto Fetch Tariffs switch off BEFORE you fetch (turning it off clears the rate)
+    and leave it off. With the switch on, TNB's rate takes over again.
     
     Expected API response format:
     ```json
@@ -362,7 +369,11 @@ fetch_all_rates:
     }
     ```
     
-    💡 Use `reset_tariff_rates` to revert to hardcoded defaults.
+    ⚠️ To keep the AFA rate from your own server, turn the Auto Fetch Tariffs switch off BEFORE
+    you fetch (turning it off clears the rates) and leave it off.
+    
+    💡 Use `reset_tariff_rates` to go back to the defaults (TNB's AFA rate and limit, and the
+    built-in values for the other rates).
   fields:
     api_url:
       name: API URL (optional)
