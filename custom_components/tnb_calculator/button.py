@@ -30,6 +30,7 @@ async def async_setup_entry(
 
     async_add_entities([
         TNBAcceptSpikeButton(coordinator, config_entry),
+        TNBUseTnbAfaRateButton(coordinator, config_entry),
     ])
 
 
@@ -76,3 +77,28 @@ class TNBAcceptSpikeButton(KeepsName, CoordinatorEntity, ButtonEntity):
         _LOGGER.info("Accept Spike Reading button pressed.")
         await self.coordinator.accept_spike_reading()
         await self.coordinator.async_refresh()
+
+
+class TNBUseTnbAfaRateButton(KeepsName, CoordinatorEntity, ButtonEntity):
+    """Button that removes the AFA rate the user set."""
+
+    _attr_icon = "mdi:cash-refund"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator, config_entry: ConfigEntry) -> None:
+        """Initialize the button."""
+        super().__init__(coordinator)
+        self._attr_name = f"{DEFAULT_NAME} Use TNB's AFA Rate"
+        self._attr_unique_id = f"{config_entry.entry_id}_use_tnb_afa_rate"
+        self._attr_device_info = device_info(config_entry.entry_id, "use_tnb_afa_rate")
+        # As text: slugify() makes "tnb_s" of the name.
+        self.entity_id = "button.tnb_calculator_use_tnb_afa_rate"
+
+    @property
+    def available(self) -> bool:
+        """Button is only pressable while an own rate is in force."""
+        return super().available and self.coordinator.afa_source() == "manual"
+
+    async def async_press(self) -> None:
+        """Handle button press."""
+        await self.coordinator.async_clear_user_afa()

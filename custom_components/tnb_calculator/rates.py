@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass, replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 TARIFF_START = date(2025, 7, 1)
@@ -109,6 +109,28 @@ class UserThreshold:
         if not isinstance(earlier, list):
             raise ValueError("earlier is not a list")
         return cls(value, applies_from, tuple(cls.from_dict(old) for old in earlier))
+
+
+@dataclass(frozen=True)
+class UserAfa:
+    """An AFA rate the user set, in force for every month until it is removed."""
+
+    rate: float  # RM/kWh, a rebate is negative
+    at: str  # ISO time it was set
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the JSON form used in storage."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Any) -> UserAfa:
+        """Read the JSON form."""
+        rate = _afa_rate(_field(data, "rate"))
+        at = _field(data, "at")
+        if not isinstance(at, str):
+            raise ValueError(f"Not a time: {at!r:.50}")
+        datetime.fromisoformat(at)  # ValueError if it is not a time
+        return cls(rate, at)
 
 
 @dataclass(frozen=True)

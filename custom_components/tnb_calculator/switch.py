@@ -14,7 +14,6 @@ from .const import (
     DEFAULT_NAME,
     DOMAIN,
     DEFAULT_RETAILING_CHARGE,
-    TARIFF_SOURCE_DEFAULT,
     AUTO_FETCH_API_URL,
 )
 from .rates import afa_for
@@ -47,10 +46,9 @@ class TNBAutoFetchSwitch(KeepsName, CoordinatorEntity, SwitchEntity):
     """Switch entity to toggle auto-fetch tariffs from API (Experimental).
     
     When ON: Fetches all tariff rates from the external API and uses them.
-    When OFF: Resets ALL rates (including AFA) to hardcoded defaults.
+    When OFF: Resets ALL rates to hardcoded defaults, except an AFA rate the user set.
     
     ⚠️ WARNING: This is an experimental feature.
-    - When turning OFF, AFA rate will also be reset to default.
     - Monitor calculated rates for accuracy when enabled.
     """
 
@@ -98,7 +96,7 @@ class TNBAutoFetchSwitch(KeepsName, CoordinatorEntity, SwitchEntity):
     def extra_state_attributes(self) -> Dict[str, Any]:
         """Return extra state attributes with warnings and status info."""
         attrs: Dict[str, Any] = {
-            "tariff_source": self.coordinator._tariff_overrides.get("source", TARIFF_SOURCE_DEFAULT),
+            "tariff_source": self.coordinator.tariff_source(),
         }
         
         if self.is_on:

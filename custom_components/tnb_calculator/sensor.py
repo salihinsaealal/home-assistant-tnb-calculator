@@ -75,9 +75,11 @@ from .cycle import Cycle, configured_day, from_450, new_cycle, next_cycle, with_
 from .entity import KeepsName, device_info, entity_id, solar_wanted
 from .rates import (
     BUILT_IN,
+    MAX_AFA_RATE,
     MAX_THRESHOLD_KWH,
     Published,
     Threshold,
+    UserAfa,
     UserThreshold,
     afa_for,
     merge,
@@ -124,6 +126,8 @@ Shares = Dict[str, Dict[date, Tuple[float, float]]]
 # in between are skipped instead of closed one by one.
 MAX_CATCH_UP = timedelta(days=366)
 HISTORY_MONTHS = 12
+# The parts of the tariff overrides that the user's own AFA rate hides in the file
+COVERED_KEYS = ("afa_rate", "source", "last_updated")
 
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
     {
@@ -353,7 +357,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._last_validation_status: str = "OK"
         self._nem_credit_balance_kwh: float = 0.0  # Persistent NEM excess rolling balance
         
-        # Tariff overrides (loaded from storage, can be set via service)
+        # Fetched rates and the webhook's. The user's own AFA rate is not here
+        # but in _user_afa: the source "manual" is only in the file, for 4.5.x.
         self._tariff_overrides: Dict[str, Any] = {
             "afa_rate": None,           # None = the rate of each month
             "source": TARIFF_SOURCE_DEFAULT,
@@ -377,6 +382,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._published: Published = BUILT_IN
         self._published_at: Optional[str] = None
         self._user_threshold: Optional[UserThreshold] = None
+        self._user_afa: Optional[UserAfa] = None
         # Which replacements of the import and export meter are done (their "at")
         self._moved_at: Optional[str] = None
         self._export_replaced_at: Optional[str] = None
@@ -625,6 +631,18 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             if not _is_number(data) or not -1 <= data <= 1:
                 raise ValueError("not a rate")
 
+        def covered_afa(data: Any) -> Dict[str, Any]:
+            covered = {key: data[key] for key in COVERED_KEYS}
+            if covered["afa_rate"] is not None:
+                afa_override(covered["afa_rate"])
+            if covered["last_updated"] is not None:
+                timestamp(covered["last_updated"])
+            if covered["source"] not in (
+                TARIFF_SOURCE_DEFAULT, TARIFF_SOURCE_API, TARIFF_SOURCE_WEBHOOK
+            ):
+                raise ValueError("unknown source")
+            return covered
+
         def closed_cycle(data: Any) -> Dict[str, Any]:
             Cycle.from_dict(data)
             if (
@@ -690,19 +708,61 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             afa_url = self._tariff_overrides.get("api_url")
         self._afa_url = read("AFA rate URL", afa_url, text, None)
 
+        self._user_afa = read(
+            "own AFA rate", ext.get("user_afa"), UserAfa.from_dict, None
+        )
+        stored = self._tariff_overrides
+        if stored.get("source") == TARIFF_SOURCE_MANUAL:
+            if self._user_afa is None and stored.get("afa_rate") is not None:
+                # Set in 4.5.x, or set here and then saved by 4.5.x
+                at = read(
+                    "time of the manual AFA rate",
+                    stored.get("last_updated"),
+                    timestamp,
+                    dt_util.now().isoformat(),
+                )
+                self._user_afa = read(
+                    "manual AFA rate",
+                    {"rate": stored["afa_rate"], "at": at},
+                    UserAfa.from_dict,
+                    None,
+                )
+            nothing = {
+                "afa_rate": None,
+                "source": (
+                    TARIFF_SOURCE_API if self._auto_fetch_enabled else TARIFF_SOURCE_DEFAULT
+                ),
+            }
+            self._tariff_overrides = {
+                **stored,
+                **read(
+                    "rate below the own one", ext.get("covered_afa"), covered_afa, nothing
+                ),
+            }
+
     def _storage_data(self) -> Dict[str, Any]:
         """Return a copy of everything that is stored.
 
         4.5.0 must still be able to read the file: its keys keep their meaning,
         and all newer data goes under "ext".
         """
+        overrides, covered = self._tariff_overrides, None
+        if self._user_afa:
+            # 4.5.x finds the user's own rate here. What it covers goes to "ext".
+            covered = {key: overrides.get(key) for key in COVERED_KEYS}
+            overrides = {
+                **overrides,
+                "afa_rate": self._user_afa.rate,
+                "source": TARIFF_SOURCE_MANUAL,
+                "last_updated": self._user_afa.at,
+            }
         return copy.deepcopy({
             "monthly_data": self._monthly_data,
             "holiday_cache": getattr(self, "_holiday_cache", {}),
             "last_holiday_fetch": getattr(self, "_last_holiday_fetch", None),
             "historical_months": self._historical_months,
             "daily_data": self._daily_data,
-            "tariff_overrides": self._tariff_overrides,
+            "tariff_overrides": overrides,
             AUTO_FETCH_ENABLED_KEY: self._auto_fetch_enabled,
             "nem_credit_balance_kwh": self._nem_credit_balance_kwh,
             "ext": {
@@ -720,6 +780,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 "user_threshold": (
                     self._user_threshold.to_dict() if self._user_threshold else None
                 ),
+                "user_afa": self._user_afa.to_dict() if self._user_afa else None,
+                "covered_afa": covered,
                 "moved_at": self._moved_at,
                 "export_replaced_at": self._export_replaced_at,
                 "afa_url": self._afa_url,
@@ -1400,43 +1462,36 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         await self._save_monthly_data()
         await self.async_refresh()
 
-    async def async_set_afa_rate(
-        self,
-        afa_rate: Optional[float] = None,
-    ) -> None:
-        """Manually set the AFA rate via service call.
-        
-        This method is for manual AFA rate overrides only.
-        For API updates, use async_fetch_afa_rate or async_fetch_all_rates.
-        
-        Args:
-            afa_rate: AFA rate in MYR/kWh (e.g., -0.0499 for rebate, 0.0891 for surcharge). Must be between -1 and 1.
+    async def async_set_afa_rate(self, afa_rate: float) -> None:
+        """Use the user's own AFA rate, for the whole running cycle and later ones.
+
+        Only async_clear_user_afa() and async_reset_tariff_rates() remove it.
         """
-        if afa_rate is not None:
-            if afa_rate < -1 or afa_rate > 1:
-                _LOGGER.warning("Invalid AFA rate: %s (must be -1 to 1)", afa_rate)
-                return
-            
-            self.bring_up_to_date()
-            self._tariff_overrides["afa_rate"] = afa_rate
-            self._tariff_overrides["source"] = TARIFF_SOURCE_MANUAL
-            self._afa_url = None
-            self._tariff_overrides["last_updated"] = dt_util.now().isoformat()
-            
-            _LOGGER.info(
-                "AFA rate set manually - AFA: %.4f MYR/kWh (source: %s)",
-                afa_rate,
-                TARIFF_SOURCE_MANUAL
-            )
-            
-            await self._save_monthly_data()
-            await self.async_refresh()
+        try:
+            own = UserAfa.from_dict({"rate": afa_rate, "at": dt_util.now().isoformat()})
+        except ValueError as ex:
+            raise ServiceValidationError(
+                f"The AFA rate must be a number from -{MAX_AFA_RATE:g} to {MAX_AFA_RATE:g} RM/kWh"
+            ) from ex
+        self.bring_up_to_date()
+        self._user_afa = own
+        _LOGGER.info("Own AFA rate set to %.4f MYR/kWh", own.rate)
+        await self._save_monthly_data()
+        await self.async_refresh()
+
+    async def async_clear_user_afa(self) -> None:
+        """Remove the user's own AFA rate, so that the next one in the order applies."""
+        self.bring_up_to_date()
+        self._user_afa = None
+        _LOGGER.info("Own AFA rate removed")
+        await self._save_monthly_data()
+        await self.async_refresh()
 
     async def async_reset_tariff_rates(self) -> None:
         """Reset ALL tariff rates to the defaults.
         
         Clears all overrides (AFA, tariffs, etc.) and reverts to:
-        - AFA: TNB's rate of each month
+        - AFA: TNB's rate of each month, without the user's own rate
         - AFA threshold: TNB's, without the user's own value
         - ToU rates: 0.2852/0.2443/0.3852/0.3443
         - Non-ToU: 0.2703/0.3703
@@ -1455,6 +1510,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             "api_url": None,
         }
         self._afa_url = None
+        self._user_afa = None
         self._user_threshold = None
         
         _LOGGER.info("All tariff rates reset to hardcoded defaults")
@@ -1720,7 +1776,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             self._auto_fetch_enabled = False
             self._auto_fetch_last_error = None
             
-            # Reset ALL tariff overrides (including AFA)
+            # Reset ALL tariff overrides. The user's own AFA rate is not one.
             self._tariff_overrides = {
                 "afa_rate": None,       # Will use the rate of each month
                 "tariffs": None,        # Will use hardcoded values
@@ -2382,9 +2438,11 @@ class TNBDataCoordinator(DataUpdateCoordinator):
     def _afa_override(self) -> Optional[float]:
         """Return the AFA rate that wins over TNB's, if there is one.
 
-        That is a rate set by service or webhook, or one from the user's own
-        server. The default server only repeats what TNB publishes.
+        That is the user's own rate, or else one from the webhook or the user's
+        own server. The default server only repeats what TNB publishes.
         """
+        if self._user_afa:
+            return self._user_afa.rate
         rate = self._tariff_overrides.get("afa_rate")
         if not _is_number(rate):
             return None
@@ -2396,6 +2454,37 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             if host in (None, urlsplit(AUTO_FETCH_API_URL).hostname):
                 return None
         return rate
+
+    def afa_source(self) -> str:
+        """Return where the AFA rate in force comes from."""
+        if self._user_afa:
+            return "manual"
+        if self._afa_override() is not None:
+            fetched = self._tariff_overrides.get("source") == TARIFF_SOURCE_API
+            return "link" if fetched else "webhook"
+        return "tnb" if self._published_at else "built_in"
+
+    def afa_details(self) -> Dict[str, Any]:
+        """Return the AFA rate in force today, and what tells whether it is old."""
+        today, source = dt_util.now().date(), self.afa_source()
+        if source == "manual":
+            last_checked = self._user_afa.at
+        elif source in ("webhook", "link"):
+            last_checked = self._tariff_overrides.get("last_updated")
+        else:
+            last_checked = self._published_at
+        return {
+            "rate": self.rule_for(today).afa_rate,
+            "source": source,
+            "tnb_rate": afa_for(today, self._published),
+            "last_checked": last_checked,
+        }
+
+    def tariff_source(self) -> str:
+        """Return the source of the tariffs, "manual" with an own AFA rate."""
+        if self._user_afa:
+            return TARIFF_SOURCE_MANUAL
+        return self._tariff_overrides.get("source", TARIFF_SOURCE_DEFAULT)
 
     def rule_for(self, day: date) -> MonthRule:
         """Return the threshold and AFA rate of a day's month."""
@@ -2817,8 +2906,12 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             "rate_ict": bill.ict_rate,
             "rate_import": 0.0,  # Not used in ToU (uses peak/offpeak instead)
             "rate_afa": afa_rate,
-            "tariff_source": self._tariff_overrides.get("source", TARIFF_SOURCE_DEFAULT),
-            "tariff_last_updated": self._tariff_overrides.get("last_updated"),
+            "tariff_source": self.tariff_source(),
+            "tariff_last_updated": (
+                self._user_afa.at
+                if self._user_afa
+                else self._tariff_overrides.get("last_updated")
+            ),
         }
 
     def _calculate_non_tou_costs(
