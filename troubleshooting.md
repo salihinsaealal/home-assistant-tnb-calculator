@@ -91,6 +91,10 @@ Look at `number.tnb_calculator_afa_rate`. Its `source` attribute says where the 
 - Reload the page in your browser (Ctrl+F5, or Cmd+Shift+R on a Mac). You may need this once after the update to 5.0. In the phone app, close the app completely and open it again
 - Check that you installed 5.0 or newer and restarted Home Assistant
 - Look for "Could not load the TNB Calculator dashboard cards" in the logs
+- Before 5.0.2, a slow phone connection could cause this too. Update to 5.0.2 or newer
+
+### "This card could not be loaded yet"
+- A part of the cards did not reach your browser. They try again by themselves, also when you come back to the page. If it stays, check your connection to Home Assistant, then reload the page
 
 ### A Card Is Missing
 - **Today's rates** is only shown with Time of Use, so with a Calendarific API key

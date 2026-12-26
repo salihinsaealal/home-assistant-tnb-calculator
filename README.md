@@ -18,7 +18,7 @@ Supports both Time of Use (ToU) and non-ToU tariffs with accurate monthly billin
 
 ---
 
-## What's New in v5.0.1
+## What's New in v5.0.2
 
 ### An animated dashboard, your own AFA rate, and tidy devices
 
@@ -28,6 +28,8 @@ Bills are calculated as in v4.5.1. Your entity IDs, their history and your total
 - **Your own AFA rate** — Type it in the new **AFA Rate** field. It stays until you press **Use TNB's AFA Rate**. [How it works](#afa-rate-and-threshold)
 - **Your AFA link works** — Save the address of your own rate server in **AFA API URL**. It is fetched at once and then every week.
 - **Devices** — Entities are sorted into TNB Calculator, Bill, Energy, Today, Solar, and Rates & AFA.
+- **Day and Month in the History card** (v5.0.2) — See each day of a billing cycle, or each month of a year with its bill. Tap a bar for its numbers.
+- **Better on phones and wide screens** (v5.0.2) — The cards no longer show "Configuration error" when a phone loads them slowly. For the new arrangement on wide screens, paste the dashboard again.
 - **New icon** (v5.0.1) — Shown by Home Assistant 2026.3 and newer.
 
 **Before you update:**
@@ -778,6 +780,8 @@ This integration is open source. Feel free to modify and share.
 
 ## Version History
 
+- v5.0.2: Day and Month in the History card, better layout, cards load on slow phones
+- v5.0.1: New icon
 - v5.0.0: Animated dashboard cards, own AFA rate, working AFA link, entities sorted into devices
 - v4.5.1: Correct bills with dated AFA threshold and monthly AFA rates, daily TNB rate check, no more frozen totals, meter replacement, Configure fixed
 - v4.5.0: Spike indicator sensor, HA notification alert, instant fix button, smart button availability

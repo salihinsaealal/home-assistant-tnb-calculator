@@ -16,6 +16,8 @@ Ready-made dashboards for the TNB Calculator integration.
 
 Do this in a **new** dashboard. Pasting replaces everything that was in it.
 
+**Did you paste it before 5.0.2?** The cards get better by themselves with the update. Only for the new arrangement, with three columns on a wide screen, you have to paste the file again.
+
 **Only want some of the cards?** Edit any dashboard, click **Add card** and search for "TNB".
 
 ### Choose your power sensors and weather
@@ -40,9 +42,12 @@ They only change what the cards show, never your bill.
 | `custom:tnb-bill-card` | The bill so far, line by line |
 | `custom:tnb-rates-card` | Today's peak and off-peak hours. Only shown with Time of Use |
 | `custom:tnb-afa-rate-card` | The AFA rate and where it comes from. Here you can set your own rate, or remove it |
-| `custom:tnb-history-card` | Your last 12 bills, and the energy of each of the last 30 days |
+| `custom:tnb-history-card` | Your last 12 bills, and the energy of each day or month. See below |
 | `custom:tnb-solar-card` | Energy sent to TNB, the credit, and the NEM balance. Only shown with an export sensor |
 
+- **Day** in the History card shows each day of a billing cycle. Tap a bar for its energy from and to TNB. There is no bill for a single day
+- **Month** shows each billing cycle of a year. Tap a bar for its energy and bill, then **Show days** to open it. A month without a kept bill shows its energy only
+- The arrows go back as far as Home Assistant has the energy of your meter, or a bill is kept
 - **Peak colours and festive decorations** need Time of Use, so a Calendarific API key. There are decorations for Hari Raya, Chinese New Year, Deepavali, Merdeka and Malaysia Day
 - **Above the AFA limit**, the red light around the house runs for about 3 seconds when you open the page and when you pass the limit. Then only the flag, the red meter, the extra cost and a thin red border stay
 
@@ -69,7 +74,7 @@ lovelace:
       filename: tnb_calculator_cards.yaml
 ```
 
-You do not have to add the cards as a resource, also if you keep your resources in YAML. The integration then loads them on every page by itself. If a card shows an error when the page opens, reload the page.
+You do not have to add the cards as a resource, also if you keep your resources in YAML. The integration then loads them on every page by itself. On a slow connection a card can be empty for a moment. If a file does not load, the cards try again by themselves.
 
 ---
 

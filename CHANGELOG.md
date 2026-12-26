@@ -2,6 +2,34 @@
 
 All notable changes to TNB Calculator will be documented in this file.
 
+## [5.0.2] - 2026-12-26
+
+Bills are calculated as before.
+
+### Added
+- **Day and Month in the History card.** It replaces "Last 30 days".
+  - **Day** shows each day of a billing cycle. Tap a bar to see its energy from and to TNB.
+  - **Month** shows each billing cycle of a year. Tap a bar to see its energy and its bill, then
+    **Show days** to open it.
+  - The arrows go back as far as Home Assistant has the energy of your meter, or a bill is kept.
+    Older months without a bill show their energy only.
+
+### Changed
+- **The dashboard uses wide screens better:** three columns instead of two, and cards beside each
+  other are equally high. **AFA rate** and **Solar** are lower on a wide screen. Did you paste the
+  dashboard before? The cards get better by themselves, but for the new arrangement you have to
+  paste `dashboards/tnb_calculator_cards.yaml` again.
+- **On a phone** all cards have the same margins, and the History card shows the 4 newest bills. The
+  button below them shows the others.
+
+### Fixed
+- **"Configuration error" on phones:** the cards no longer wait for all their files before Home
+  Assistant can show them. If a file does not load, they try again by themselves.
+- **A meter without a reading:** its card says "since" only if the time of the last reading is known.
+  The first 15 minutes after a start no longer end early when Home Assistant starts again.
+- **Solar card:** without a reading from the import meter and nothing counted in this cycle, the NEM
+  balance shows "—" and not a number that is not known yet.
+
 ## [5.0.1] - 2026-12-26
 
 ### Changed
