@@ -93,7 +93,7 @@ function why(data, now, timeZone) {
   if (hour < 14) return "off-peak until 2 PM";
   // In peak hours the data is older than the clock.
   if (hour < 22) return "off-peak now";
-  return day === "Fri" ? "off-peak all weekend" : "off-peak until 2 PM tomorrow";
+  return day === "Fri" ? "off-peak all weekend" : "off-peak overnight";
 }
 
 /** The two lines over the house. */
@@ -122,11 +122,11 @@ export function limitText(data) {
   const { usage, over, near, extra } = data;
   const limit = data.limit.value;
   if (over) {
-    // Over, but nothing to pay: a cycle over two months with different limits.
+    // Over, but nothing extra to pay, as when an AFA rebate cancels the other charges.
     const cost = extra ? `: ${extra > 0 ? "+" : ""}${money(extra)} on this bill` : "";
     return {
       title: `${amount(usage - limit)} kWh over the limit`,
-      line: `AFA now applies to all ${used(usage)} kWh, plus the retail charge and service tax.`,
+      line: "AFA, the retail charge and service tax now apply.",
       label: `AFA limit passed${cost}`,
       flag: "over",
     };
@@ -136,7 +136,7 @@ export function limitText(data) {
   return {
     title,
     line: near
-      ? `Above ${limit} kWh, AFA applies to everything you used, plus the retail charge and service tax.`
+      ? `Above ${limit} kWh, AFA, the retail charge and service tax apply.`
       : `${left} kWh left before AFA, the retail charge and service tax start.`,
     label: near ? `${left} kWh left` : "",
     flag: near ? "near" : "none",
