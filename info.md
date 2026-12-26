@@ -10,6 +10,8 @@
 
 </div>
 
+<img src="https://raw.githubusercontent.com/salihinsaealal/home-assistant-tnb-calculator/master/images/dashboard.webp" alt="The TNB Calculator dashboard: a house with solar panels selling to TNB, the AFA limit, the bill so far, the history by day, today's rates, the AFA rate and solar" width="100%"/>
+
 A Home Assistant integration to calculate your TNB (Tenaga Nasional Berhad) electricity costs in Malaysia. Supports both Time of Use (ToU) and non-ToU tariffs with accurate monthly billing calculations.
 
 ## Features

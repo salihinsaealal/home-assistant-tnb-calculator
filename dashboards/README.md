@@ -6,6 +6,8 @@ Ready-made dashboards for the TNB Calculator integration.
 
 `tnb_calculator_cards.yaml`, for TNB Calculator 5.0 and newer. The cards come with the integration, so you need nothing else from HACS. It shows your home, the AFA limit, the bill, the rates, the history and solar, on a computer and on a phone.
 
+<img src="https://raw.githubusercontent.com/salihinsaealal/home-assistant-tnb-calculator/master/images/dashboard.webp" alt="The TNB Calculator dashboard: a house with solar panels selling to TNB, the AFA limit, the bill so far, the history by day, today's rates, the AFA rate and solar" width="100%"/>
+
 ### Add it
 
 1. After the update to 5.0, reload the page in your browser once. In the phone app, close the app completely and open it again

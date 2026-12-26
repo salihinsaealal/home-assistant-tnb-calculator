@@ -14,6 +14,10 @@
 
 Supports both Time of Use (ToU) and non-ToU tariffs with accurate monthly billing calculations
 
+<img src="https://raw.githubusercontent.com/salihinsaealal/home-assistant-tnb-calculator/master/images/dashboard.webp" alt="The TNB Calculator dashboard: a house with solar panels selling to TNB, the AFA limit, the bill so far, the history by day, today's rates, the AFA rate and solar" width="100%"/>
+
+<sub>The dashboard that comes with the integration, with example data</sub>
+
 </div>
 
 ---
@@ -649,6 +653,10 @@ None of these changes your bill.
 - **Peak colours and festive decorations** need Time of Use, so a Calendarific API key. There are decorations for Hari Raya, Chinese New Year, Deepavali, Merdeka and Malaysia Day
 - **Today's rates** is only shown with Time of Use, and **Solar** only with an export sensor
 - **To turn off motion**, edit a card and turn off **Motion**
+
+**When you pass the AFA limit**, the house warns you and shows the extra cost:
+
+<img src="https://raw.githubusercontent.com/salihinsaealal/home-assistant-tnb-calculator/master/images/dashboard-phone.webp" alt="The house card on a phone after the AFA limit is passed: red border, an AFA flag, and the extra cost on the bill" width="300"/>
 
 More about each card, and dashboards in YAML mode: [dashboards/README.md](dashboards/README.md).
 
