@@ -350,11 +350,18 @@ def _form_schema(values: Dict[str, Any], *, cards: bool = False) -> vol.Schema:
             ),
         }
     )
-    # No default on the section: the frontend would show it in place of the
-    # values inside. A section that is left out has nothing in it.
-    return schema.extend(
-        {vol.Optional(CONF_CARDS): section(card_fields, {"collapsed": True})}
+    # The frontend of 2024.12 does not look inside an optional section, so the
+    # section has the values too. Not as a default, which would bring them back
+    # when the section is left out.
+    saved = {
+        str(field): values[str(field)]
+        for field in card_fields.schema
+        if values[str(field)]
+    }
+    marker = vol.Optional(
+        CONF_CARDS, description={"suggested_value": saved} if saved else None
     )
+    return schema.extend({marker: section(card_fields, {"collapsed": True})})
 
 
 class TNBCalculatorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
