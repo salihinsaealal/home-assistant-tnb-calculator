@@ -76,8 +76,9 @@ again with the new rules. Months that are already closed are not.
   advice also follow the limit.
 - **Billing Start Day** is changed in Configure. The entity only shows it, and is now under Diagnostics.
 - **Units:** only meters in kWh, Wh or MWh can be chosen. Others, such as GWh and MJ, are refused.
-- **Net Energy's long-term statistics** show one step after the update, because negative values were
-  ignored before; import and export statistics are not affected.
+- **Net Energy's long-term statistics** now follow the sensor, including below zero. They show a step
+  after the update and go back towards zero at each new billing cycle. Import and export statistics
+  are not affected.
 - **Tariff server 3.1.1** (`tnb-afa-scraper`, a separate service): keeps its saved rates when a fetch
   fails, `/refresh` contacts TNB at most once in 10 minutes, and `/debug` is off by default.
 

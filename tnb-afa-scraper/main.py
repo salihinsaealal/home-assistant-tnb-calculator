@@ -212,17 +212,17 @@ def _seconds_until_fetch_allowed() -> int:
 
 def _seed_fetch_limit() -> None:
     """Count the fetch behind the saved rates, so a restart keeps the limit."""
-    # A cache from before forecasts were flagged is fetched again at once.
-    if _cache.get("source") == "rates.js" and any(
-        "forecast" not in r for r in _cache.get("all_rates", [])
-    ):
-        return
     try:
+        # A cache from before forecasts were flagged is fetched again at once.
+        if _cache.get("source") == "rates.js" and any(
+            "forecast" not in r for r in _cache.get("all_rates", [])
+        ):
+            return
         last = datetime.fromisoformat(_cache["last_scraped"])
         if last <= datetime.now():
             _retry_state["last_live_fetch"] = last
     except (KeyError, TypeError, ValueError):
-        pass  # no time, or not one that can be compared
+        pass  # damaged, or no time that can be compared
 
 
 async def _within_time_limit(fetch):
@@ -545,7 +545,7 @@ def _parse_fuel_by_month(js_text: str) -> List[Dict[str, Any]]:
             continue
         line = line_of(offset)
         if line in entry_lines:
-            if text.lstrip("*").strip().lower() not in ("", "update-monthly"):
+            if "".join(text.lower().split()) not in ("", "update-monthly", "*update-monthly"):
                 marked.add(line)
         # A comment about forecasts on its own line could cover the entries
         # below it, which would then pass as confirmed. A commented-out entry

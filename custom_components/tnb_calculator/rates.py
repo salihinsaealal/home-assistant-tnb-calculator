@@ -269,7 +269,8 @@ def parse_rates_js(text: str) -> Published:
         if month in afa or month in unconfirmed:
             raise ValueError(f"Two rates for {month}")
         rate = _afa_rate(float(match["rate"]))
-        if (match["comment"] or "").strip().lstrip("*").strip().lower() in ("", "update-monthly"):
+        comment = "".join((match["comment"] or "").lower().split())
+        if comment in ("", "update-monthly", "*update-monthly"):
             afa[month] = rate
         else:
             unconfirmed.add(month)
