@@ -511,11 +511,11 @@ export const needsDays = ({ now, bill }) => !now && !known(bill?.kwh);
  * The energy and bill of a cycle: from its own bill, so far for the present one, and else the sum of its days.
  * `bars` are dayBars() from some day before it, `before` as in afterGap(). Without `bars` its days are not known.
  * `sent` is false when there are no statistics of the energy to TNB.
- * Of the sum, `missing` counts the days without a number, and `quiet` the last ones that say 0: after them the
- * energy may have come later, in the next cycle.
+ * Of the sum, `missing` and `unsent` count the days without a number from and to TNB (`alike` when they are the same
+ * days), and `quiet` the last ones that say 0: after them the energy may have come later, in the next cycle.
  */
 export function cycleNumbers(cycle, data, { bars = null, before = false, sent = true } = {}) {
-  const { bill, now } = cycle, exports = data.export, found = { cycle, now, cost: null, actual: null, summed: false, missing: 0, quiet: 0, days: 0, after: false };
+  const { bill, now } = cycle, exports = data.export, found = { cycle, now, cost: null, actual: null, summed: false, missing: 0, unsent: 0, alike: true, quiet: 0, days: 0, after: false };
   if (now) {
     const none = uncounted(data);
     return { ...found, import: none ? null : data.usage, export: exports && !unsent(data) ? data.nem.exported : null, cost: none ? null : data.bill.total };
@@ -525,37 +525,55 @@ export function cycleNumbers(cycle, data, { bars = null, before = false, sent = 
 
   const at = (bars ?? []).findIndex((bar) => bar.day === cycle.start);
   if (at < 0) return { ...found, import: null, export: null };
-  const own = bars.slice(at).filter((bar) => bar.day <= cycle.end);
+  const own = bars.slice(at).filter((bar) => bar.day <= cycle.end), both = exports && sent;
+  const lacks = (side) => own.filter((bar) => !known(bar[side])).length;
   const sum = (side) => {
     const numbers = own.map((bar) => bar[side]).filter(known);
     return numbers.length ? numbers.reduce((all, kwh) => all + kwh, 0) : null;
   };
   return {
-    ...found, import: sum("import"), export: exports && sent ? sum("export") : null, summed: true, days: own.length,
-    missing: own.filter((bar) => !known(bar.import) || (exports && sent && !known(bar.export))).length,
+    ...found, import: sum("import"), export: both ? sum("export") : null, summed: true, days: own.length,
+    missing: lacks("import"), unsent: both ? lacks("export") : 0,
+    alike: !both || own.every((bar) => known(bar.import) === known(bar.export)),
     quiet: [...own].reverse().findIndex((bar) => bar.import !== 0),
     // Only energy from before this cycle matters here: a gap within it is in the sum.
     after: own.some((bar) => bar.import > 0) && at > 0 && !(bars[at - 1].import > 0) && (before || bars.slice(0, at).some((bar) => bar.import !== null)),
   };
 }
 
-const partly = (numbers) => numbers.summed && known(numbers.import ?? numbers.export) && (numbers.missing > 0 || numbers.quiet > 0);
-/** Whether the bar of a cycle is not the whole of it. */
-export const isPart = (numbers) => numbers.now || partly(numbers);
+const partly = (numbers, side) =>
+  numbers.summed && known(numbers[side]) && (side === "import" ? numbers.missing > 0 || numbers.quiet > 0 : numbers.unsent > 0);
+/** Whether the bar of a cycle, "import" or "export", is not the whole of it. */
+export const isPart = (numbers, side = "import") => numbers.now || partly(numbers, side);
+
+/** What the days of a cycle do not tell, in words. One side is named when the other one has other days. */
+function lacking(numbers) {
+  const { missing, unsent, alike, quiet, days } = numbers, parts = [];
+  const of = (count) => `missing for ${count} of ${days} days`;
+  const say = (words, part) => parts.push(`${words}${part ? ", so this may not be all of it" : ""}.`);
+  const imports = partly(numbers, "import"), exports = partly(numbers, "export");
+  if (missing && alike) say(`Numbers are ${of(missing)}`, true);
+  if (!missing && quiet > 0) say(`No usage is recorded for the last ${quiet > 1 ? `${quiet} days` : "day"}`, true);
+  if (!alike) {
+    const from = `Energy from TNB is ${of(missing)}`, to = missing ? `${from}, and energy to TNB for ${unsent} of ${days} days` : `Energy to TNB is ${of(unsent)}`;
+    say(unsent ? to : from, (missing && imports) || exports);
+  }
+  return parts.join(" ");
+}
 
 /** The energy and bill of a cycle in words. `updated` as in cycleName(). */
 export function cycleWords(numbers, exports, updated) {
-  const { cycle, now, cost, actual, summed, missing, quiet, days, after } = numbers, { import: used, export: sent } = numbers;
+  const { cycle, now, cost, actual, summed, after } = numbers, { import: used, export: sent } = numbers;
   const bill = (name, value) => `${name} ${known(value) ? money(value) : "not known"}`;
-  const part = partly(numbers), nothing = summed && used === null && sent === null;
-  const lacks = missing ? `Numbers are missing for ${missing} of ${days} days` : `No usage is recorded for the last ${quiet > 1 ? `${quiet} days` : "day"}`;
+  const nothing = summed && used === null && sent === null;
+  const part = partly(numbers, "import") || (used === null && partly(numbers, "export"));
   return {
     title: cycleName(cycle, updated) + (now ? ", so far" : part ? ", not complete" : ""),
     import: nothing ? "no data" : summed && used === 0 ? "no usage recorded" : energyText(used),
     export: exports && !nothing && (sent !== 0 || used > 0) ? energyText(sent) : "",
     bill: now ? bill("Bill so far", cost) : cycle.bill ? bill("Bill", cost) : "No bill kept for this month",
     theirs: known(actual) ? bill("TNB's bill", actual) : "",
-    note: [part && `${lacks}, so this may not be all of it.`, after && AFTER_GAP].filter(Boolean).join(" "),
+    note: [summed && !nothing && lacking(numbers), after && AFTER_GAP].filter(Boolean).join(" "),
   };
 }
 

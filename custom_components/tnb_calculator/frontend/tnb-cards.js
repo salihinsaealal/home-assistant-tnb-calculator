@@ -53,8 +53,9 @@ class Files {
           clearTimeout(timer);
           this.#paused.delete(next);
           if (file.VERSION === VERSION) done(file);
-          // Tried again after an update. The old cards cannot use the new file.
-          else this.#say("TNB Calculator was updated. Reload this page to see this card.");
+          // The files were replaced between two requests. The browser may keep such a mix until the address
+          // changes, which it does when Home Assistant starts.
+          else this.#say("TNB Calculator was updated. Restart Home Assistant if you have not done that yet, then reload this page.");
         }, () => {
           if (mine !== tries) return; // A later try is under way.
           clearTimeout(timer);
@@ -1001,19 +1002,22 @@ class AfaRateCard extends TnbCard {
 
 const HOUR = 60 * MINUTE;
 const LONGEST = 366; // Days in one request.
+const WRITTEN = 10 * MINUTE; // After this the statistics have the last hour of a day.
+const LOOKED = 10000; // Between two tries when the card is looked at again and again.
 
 /** Energy from Home Assistant's statistics, asked for once for all cards together. */
 export class DailyEnergy {
   #kept = new Map();
 
   /**
-   * A promise of the days `from` to `to`: { day, import, export }, or null when it did not work. `day` is the day it was asked.
-   * Days that were over by then do not change, and are not asked for again. `again`: nor is a failure kept.
+   * A promise of the days `from` to `to`: { day, import, export }, or null when it did not work. `day` and later ones
+   * were not finished when it was asked. Days that were over by then do not change, and are not asked for again.
+   * `pause` is the longest time to leave a failure alone. With an older answer, that one stays, with `failed`.
    */
-  days(hass, { imports, exports }, { from, to }, zone, again) {
-    const over = (at) => core.dayOf(new Date(at - HOUR), zone) > to; // The last hour of a day is written after it.
-    return this.#get(["day", imports, exports, from, to], over, again, async () => {
-      const day = core.dayOf(new Date(), zone), parts = [];
+  days(hass, { imports, exports }, { from, to }, zone, pause) {
+    const over = (at) => core.dayOf(new Date(at - HOUR), zone) > to; // Kept for good, so with time to spare.
+    return this.#get(["day", imports, exports, from, to], over, pause, async () => {
+      const day = core.dayOf(new Date(Date.now() - WRITTEN), zone), parts = [];
       for (let start = from; start <= to; start = core.addDays(start, LONGEST)) {
         const end = core.addDays(start, LONGEST - 1);
         parts.push(this.#ask(hass, [imports, exports], "day", start, end < to ? end : to));
@@ -1024,21 +1028,34 @@ export class DailyEnergy {
   }
 
   /** A promise of { month }, the 1st of the first month with statistics or null, or of null when it did not work. */
-  first(hass, { imports, exports }, zone, again) {
-    return this.#get(["month", imports, exports], (at, { month }) => month !== null, again, async () => {
+  first(hass, { imports, exports }, zone, pause) {
+    return this.#get(["month", imports, exports], (at, { month }) => month !== null, pause, async () => {
       const rows = await this.#ask(hass, [imports, exports], "month", "2000-01-01");
       const months = [imports, exports].flatMap((id) => Object.keys(core.dailyKwh(rows[id], zone)));
       return { month: months.sort()[0] ?? null };
     });
   }
 
-  /** What is kept, unless it is over an hour old. `lasts` tells of an answer whether it stays right for good. */
-  #get(parts, lasts, again, ask) {
-    const key = JSON.stringify(parts), kept = this.#kept.get(key);
-    const fresh = kept && (Date.now() - kept.at < HOUR || (kept.answer && lasts(kept.at, kept.answer)));
-    if (fresh && !(again && kept.answer === null)) return kept.promise;
-    const mine = { at: Date.now(), answer: undefined };
-    mine.promise = ask().catch(() => null).then((answer) => (mine.answer = answer));
+  /**
+   * What is kept, unless it is over an hour old. `lasts` tells of an answer whether it stays right for good.
+   * A failure is tried again after 1 minute, 2, 4 and so on up to an hour, or after `pause` if that is sooner.
+   */
+  #get(parts, lasts, pause = HOUR, ask) {
+    const key = JSON.stringify(parts), old = this.#kept.get(key), now = Date.now();
+    if (old) {
+      const wait = old.failed ? Math.min(pause, MINUTE * 2 ** (old.tries - 1), HOUR) : HOUR;
+      if (now - old.asked < wait || (old.answer && lasts(old.at, old.answer))) return old.promise;
+    }
+    // `at` is when the answer was asked for, `asked` when anything was, and `tries` counts the failures in a row.
+    const mine = { asked: now, at: old?.at, answer: old?.answer ?? null, tries: old?.tries ?? 0, failed: false };
+    mine.promise = ask().then((answer) => {
+      Object.assign(mine, { at: now, answer, tries: 0 });
+      return answer;
+    }, () => {
+      mine.failed = true;
+      mine.tries++;
+      return mine.answer && { ...mine.answer, failed: true };
+    });
     this.#kept.set(key, mine);
     return mine.promise;
   }
@@ -1166,6 +1183,8 @@ class HistoryCard extends TnbCard {
   #energy = {};
   #first = null; // The first day with statistics, once the days around it have been seen.
   #entry = null; // The home that the choice belongs to.
+  #lost = false; // The connection was, since the statistics were last asked for,
+  #away = true; // or nobody could see the card.
   #cycles = []; // The oldest first.
   #shown = []; // Those in the chart: the chosen one, or all of its year.
   #bars = []; // What can be picked: { day, … } or cycleNumbers().
@@ -1203,8 +1222,9 @@ class HistoryCard extends TnbCard {
     click("back", () => this.#step(-1));
     click("on", () => this.#step(1));
     click("open", () => {
+      // This button goes away, and the chart too until its days are there. The one for days stays, so it takes the focus.
+      this.shadowRoot.querySelector('[data-t="by-day"]').focus({ preventScroll: true });
       this.#choose({ view: "day" });
-      plot.focus({ preventScroll: true }); // The button is gone.
     });
     click("more", () => {
       this.#all = !this.#all;
@@ -1261,8 +1281,10 @@ class HistoryCard extends TnbCard {
     return wanted.length ? { from: core.leadOf(wanted[0].start), to: wanted.at(-1).end } : null;
   }
 
-  /** Ask for the numbers, but only for someone who can see them. `again` also after a failure. */
+  /** Ask for the numbers, but only for someone who can see them. `again`: at once if they failed before. */
   looked(again = false) {
+    if (this.hass.connected === false) this.#lost = true;
+    if (!this.visible) this.#away = true;
     if (!this.#ctx) return;
     const { entry, data, entities, zone } = this.#ctx;
     if (this.#entry !== null && entry !== this.#entry) this.#cycle = this.#day = null;
@@ -1278,8 +1300,10 @@ class HistoryCard extends TnbCard {
     if (range !== this.#range) this.#energy = {}; // An answer that is still to come belongs to what was chosen before.
     this.#range = range;
     if (!this.visible || !ids.imports || this.hass.connected === false) return;
-    this.#ask(this.#since, this.daily.first(this.hass, ids, zone, again));
-    if (days) this.#ask(this.#energy, this.daily.days(this.hass, ids, days, zone, again));
+    const pause = again || this.#lost ? 0 : this.#away ? LOOKED : undefined;
+    this.#ask(this.#since, this.daily.first(this.hass, ids, zone, pause));
+    if (days) this.#ask(this.#energy, this.daily.days(this.hass, ids, days, zone, pause));
+    this.#lost = this.#away = false;
   }
 
   #ask(question, asked) {
@@ -1371,6 +1395,7 @@ class HistoryCard extends TnbCard {
     if (needed && answer === null) return month ? "The energy of months without a bill is not available right now." : "Daily energy is not available right now.";
     if (!some) return month ? "No energy is recorded in this year." : "No daily energy is recorded for these days.";
     if (needed && lost) return missing("Export Energy", `The energy to TNB of ${month ? "months without a bill" : "each day"} needs`);
+    if (needed && answer.failed) return "Newer energy is not available right now.";
     return this.#since.answer === null ? "Whether there is older energy is not known right now." : "";
   }
 
@@ -1411,14 +1436,14 @@ class HistoryCard extends TnbCard {
     const sent = (bar) => (bar.export === 0 && bar.import > 0 ? little : size(bar.export));
     const part = (value) => (value ? `${round2(value)}%` : "0");
     this.list(root.querySelector(".days"), '<g><rect class="in" rx="1.5"/><rect class="out" rx="1.5"/></g>', this.#bars, (node, bar) => {
-      const [up, down] = node.children, high = size(bar.import), open = month ? core.isPart(bar) : bar.day >= answer.day;
+      const [up, down] = node.children, high = size(bar.import), open = (side) => (month ? core.isPart(bar, side) : bar.day >= answer.day);
       const place = { x: `${round2((this.#lead + this.#bars.indexOf(bar) + 0.15) * slot)}%`, width: `${round2(0.7 * slot)}%` };
-      const set = (rect, more) => {
+      const set = (rect, side, more) => {
         for (const [key, value] of Object.entries({ ...place, ...more })) rect.setAttribute(key, value);
-        rect.classList.toggle("open", open);
+        rect.classList.toggle("open", open(side));
       };
-      set(up, { y: part(zero - high), height: part(high) });
-      set(down, { y: part(zero), height: part(out && sent(bar)) });
+      set(up, "import", { y: part(zero - high), height: part(high) });
+      set(down, "export", { y: part(zero), height: part(out && sent(bar)) });
     });
     const line = root.querySelector(".zero");
     for (const key of ["y1", "y2"]) line.setAttribute(key, part(Math.min(99.6, zero)));

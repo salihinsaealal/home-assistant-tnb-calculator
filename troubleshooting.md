@@ -96,6 +96,9 @@ Look at `number.tnb_calculator_afa_rate`. Its `source` attribute says where the 
 ### "This card could not be loaded yet"
 - A part of the cards did not reach your browser. They try again by themselves, also when you come back to the page. If it stays, check your connection to Home Assistant, then reload the page
 
+### "TNB Calculator was updated"
+- Your browser has files of two versions. Restart Home Assistant if you have not done that since the update, then reload the page
+
 ### A Card Is Missing
 - **Today's rates** is only shown with Time of Use, so with a Calendarific API key
 - **Solar** is only shown with an export sensor
