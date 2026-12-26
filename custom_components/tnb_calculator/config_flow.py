@@ -10,7 +10,7 @@ from asyncio import TimeoutError
 from homeassistant import config_entries
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import callback
-from homeassistant.data_entry_flow import FlowResult
+from homeassistant.data_entry_flow import FlowResult, section
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_registry import async_get as async_get_entity_registry
@@ -23,8 +23,13 @@ from .const import (
     CONF_EXPORT_ENTITY,
     CONF_IMPORT_ENTITY,
     CONF_BILLING_START_DAY,
+    CONF_CARDS,
+    CONF_GRID_POWER,
+    CONF_GRID_POWER_REVERSED,
     CONF_REPLACED_EXPORT,
     CONF_REPLACED_IMPORT,
+    CONF_SOLAR_POWER,
+    CONF_WEATHER,
     DOMAIN,
 )
 from .cycle import configured_day
@@ -35,6 +40,7 @@ _LOGGER = logging.getLogger(__name__)
 ALLOWED_DOMAINS = {"sensor", "utility_meter"}
 ALLOWED_DEVICE_CLASSES = {"energy"}
 ALLOWED_STATE_CLASSES = {"total", "total_increasing", "measurement"}
+POWER_UNITS = {"W", "kW"}
 
 
 def _is_allowed_unit(unit: Optional[str]) -> bool:
@@ -150,6 +156,17 @@ async def async_validate_energy_entity(
     return None
 
 
+def _is_power_sensor_usable(hass, entity_id: str) -> bool:
+    """Whether the cards can read this sensor. An unknown unit is accepted."""
+    state = hass.states.get(entity_id)
+    unit = state and state.attributes.get("unit_of_measurement")
+    if not unit:
+        # An offline sensor has no attributes, but the registry may know its unit.
+        entry = async_get_entity_registry(hass).async_get(entity_id)
+        unit = entry and entry.unit_of_measurement
+    return not unit or unit in POWER_UNITS
+
+
 async def async_validate_calendarific_api_key(hass, api_key: str) -> Optional[str]:
     """Validate Calendarific API key and return error code if invalid."""
 
@@ -201,15 +218,22 @@ async def async_validate_calendarific_api_key(hass, api_key: str) -> Optional[st
 
 
 def _clean(source: Mapping[str, Any]) -> Dict[str, Any]:
-    """Return the four settings from a form or a config entry; None is an empty one."""
-    def text(key: str) -> Optional[str]:
-        return (source.get(key) or "").strip() or None
+    """Return the settings from a form or a config entry; None is an empty one."""
+    # A form has the card settings in a section, a config entry has them flat.
+    cards = source.get(CONF_CARDS, source)
+
+    def text(key: str, values: Mapping[str, Any] = source) -> Optional[str]:
+        return (values.get(key) or "").strip() or None
 
     return {
         CONF_IMPORT_ENTITY: text(CONF_IMPORT_ENTITY),
         CONF_EXPORT_ENTITY: text(CONF_EXPORT_ENTITY),
         CONF_CALENDARIFIC_API_KEY: text(CONF_CALENDARIFIC_API_KEY),
         CONF_BILLING_START_DAY: configured_day(source.get(CONF_BILLING_START_DAY)),
+        CONF_GRID_POWER: text(CONF_GRID_POWER, cards),
+        CONF_GRID_POWER_REVERSED: bool(cards.get(CONF_GRID_POWER_REVERSED)) or None,
+        CONF_SOLAR_POWER: text(CONF_SOLAR_POWER, cards),
+        CONF_WEATHER: text(CONF_WEATHER, cards),
     }
 
 
@@ -235,6 +259,11 @@ async def _async_find_errors(
         )
         if error:
             errors[CONF_EXPORT_ENTITY] = error
+
+    for key in (CONF_GRID_POWER, CONF_SOLAR_POWER):
+        if key in changed and new[key] and not _is_power_sensor_usable(hass, new[key]):
+            # Not on the field: the frontend shows no error inside a section.
+            errors["base"] = "power_invalid_unit"
 
     if CONF_CALENDARIFIC_API_KEY in changed and new[CONF_CALENDARIFIC_API_KEY] and not errors:
         error = await async_validate_calendarific_api_key(hass, new[CONF_CALENDARIFIC_API_KEY])
@@ -262,8 +291,10 @@ def _find_other_user(hass, entry, import_entity: str) -> Optional[str]:
     return None
 
 
-def _form_schema(values: Dict[str, Any]) -> vol.Schema:
+def _form_schema(values: Dict[str, Any], *, cards: bool = False) -> vol.Schema:
     """Return the form, filled in with these settings.
+
+    Only Configure asks for the card settings.
 
     A field that can be cleared has a suggested value. With a default, Home
     Assistant would put the old value back.
@@ -291,7 +322,7 @@ def _form_schema(values: Dict[str, Any]) -> vol.Schema:
         value = values[key]
         return vol.Optional(key, description={"suggested_value": value} if value else None)
 
-    return vol.Schema(
+    schema = vol.Schema(
         {
             vol.Required(
                 CONF_IMPORT_ENTITY, default=values[CONF_IMPORT_ENTITY] or vol.UNDEFINED
@@ -302,6 +333,27 @@ def _form_schema(values: Dict[str, Any]) -> vol.Schema:
                 CONF_BILLING_START_DAY, default=values[CONF_BILLING_START_DAY]
             ): selector_billing_day,
         }
+    )
+    if not cards:
+        return schema
+
+    selector_power = selector.EntitySelector(
+        selector.EntitySelectorConfig(domain="sensor", device_class="power")
+    )
+    card_fields = vol.Schema(
+        {
+            optional(CONF_GRID_POWER): selector_power,
+            optional(CONF_GRID_POWER_REVERSED): selector.BooleanSelector(),
+            optional(CONF_SOLAR_POWER): selector_power,
+            optional(CONF_WEATHER): selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="weather")
+            ),
+        }
+    )
+    # No default on the section: the frontend would show it in place of the
+    # values inside. A section that is left out has nothing in it.
+    return schema.extend(
+        {vol.Optional(CONF_CARDS): section(card_fields, {"collapsed": True})}
     )
 
 
@@ -361,7 +413,7 @@ class TNBCalculatorOptionsFlow(config_entries.OptionsFlow):
 
         return self.async_show_form(
             step_id="init",
-            data_schema=_form_schema(values),
+            data_schema=_form_schema(values, cards=True),
             errors=errors,
         )
 

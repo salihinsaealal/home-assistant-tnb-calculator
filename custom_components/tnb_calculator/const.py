@@ -18,6 +18,12 @@ CONF_REPLACED_EXPORT = "replaced_export"
 CONF_COUNTRY = "country"
 CONF_YEAR = "year"
 CONF_BILLING_START_DAY = "billing_start_day"
+# What the dashboard cards show. No bill uses them.
+CONF_CARDS = "cards"  # their section in Configure; the options store them flat
+CONF_GRID_POWER = "grid_power"
+CONF_GRID_POWER_REVERSED = "grid_power_reversed"
+CONF_SOLAR_POWER = "solar_power"
+CONF_WEATHER = "weather"
 CONF_VERSION = "4.5.1"
 
 # Tariff defaults (can be overridden via service)

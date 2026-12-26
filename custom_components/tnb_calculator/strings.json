@@ -51,6 +51,24 @@
         "data_description": {
           "import_entity": "Replaced your meter? Choose the new one here. Totals, history and settings are kept, and counting goes on from its present reading.",
           "billing_start_day": "A change does not reset anything today. The present billing cycle ends the day before the new day next comes."
+        },
+        "sections": {
+          "cards": {
+            "name": "Dashboard cards",
+            "description": "All of these are optional. They only change what the dashboard cards show, and do not affect bills.",
+            "data": {
+              "grid_power": "Grid power sensor",
+              "grid_power_reversed": "Grid power is negative when buying",
+              "solar_power": "Solar power sensor",
+              "weather": "Weather"
+            },
+            "data_description": {
+              "grid_power": "The power now, in W or kW. A positive number means buying from TNB.",
+              "grid_power_reversed": "Turn this on if the grid power sensor shows a negative number while you buy from TNB.",
+              "solar_power": "The power your solar panels make now, in W or kW. Leave empty without solar.",
+              "weather": "Used to show clouds and rain."
+            }
+          }
         }
       }
     },
@@ -73,7 +91,8 @@
       "api_key_timeout": "Timed out while contacting Calendarific API",
       "api_key_cannot_connect": "Cannot connect to Calendarific API",
       "api_key_unknown_error": "Unexpected error occurred while validating API key",
-      "entity_in_use": "Another TNB Calculator entry already uses this meter"
+      "entity_in_use": "Another TNB Calculator entry already uses this meter",
+      "power_invalid_unit": "The power sensors under Dashboard cards must report W or kW"
     }
   },
   "title": "TNB Calculator",
