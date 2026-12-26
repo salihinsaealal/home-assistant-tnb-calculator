@@ -108,7 +108,9 @@ data:
   api_url: "http://<your-server-ip>:8001/afa/simple"
 ```
 
-### Daily Automation (recommended)
+With TNB Calculator 5.0 or newer, it is simpler to save this address in the **AFA API URL** field of the device **TNB Calculator Rates & AFA**. It is then fetched every week, and **Auto Fetch Tariffs** does not replace its rate.
+
+### Daily Automation
 
 ```yaml
 automation:

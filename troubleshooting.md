@@ -75,9 +75,9 @@ Look at `number.tnb_calculator_afa_rate`. Its `source` attribute says where the 
 
 | `source` | Meaning | To stop using it |
 |---|---|---|
-| `manual` | Your own rate. It stays until you remove it, also in a new month | Press **Use TNB's AFA Rate** |
-| `webhook` | Sent to the integration's webhook | Stop what sends it, then run `reset_tariff_rates` |
-| `link` | From your link, or from a URL given to `fetch_afa_rate` or `fetch_all_rates` | Stop any automation that fetches, then clear the **AFA API URL** field. If it is empty already, run `reset_tariff_rates` |
+| `manual` | Your own rate. It stays until you remove it, also in a new month | Press **Use TNB's AFA Rate** (on the card: **Remove my own rate**) |
+| `webhook` | Sent to the integration's webhook | Stop what sends it, then run `reset_tariff_rates`. This also clears your link and your AFA threshold |
+| `link` | From your link, or from a URL given to `fetch_afa_rate` or `fetch_all_rates` | Stop any automation that fetches, then clear the **AFA API URL** field. If it is empty already, run `reset_tariff_rates`. To go back to your saved link only, stop the automation and run `fetch_afa_rate` without a URL |
 | `tnb` | TNB's rate, read once a day | |
 | `built_in` | TNB's rate as known when this version was released. TNB's file has not been read yet | |
 
@@ -105,6 +105,10 @@ Look at `number.tnb_calculator_afa_rate`. Its `source` attribute says where the 
 ### No Peak Colours or Festive Decorations
 - Both need Time of Use, so a Calendarific API key
 - There are decorations for Hari Raya, Chinese New Year, Deepavali, Merdeka and Malaysia Day
+
+### The Card Is Pale and Says "has given no reading since"
+- Your meter's sensor is unavailable, or its state is not a number. Look at that sensor in Home Assistant. A drop of less than 15 minutes is not shown
+- Your totals and bill are only counted up to that time. When the meter is back, the energy it measured meanwhile is added. If that is a very large amount, TNB Calculator asks you in Settings > Repairs
 
 ### The Card Is Pale and Says "Last updated"
 - TNB Calculator has not updated for more than an hour. Check it under Settings > Devices & services, and look at the logs

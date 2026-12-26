@@ -419,7 +419,7 @@ The **AFA rate** card on the dashboard has the same field. The service `tnb_calc
 
 Your rate is used for the whole of the present billing cycle and for later ones. It stays until you remove it, also in a new month. The **Auto Fetch Tariffs** switch does not change it. Closed cycles keep the rate they had.
 
-**To remove your own rate:** press **Use TNB's AFA Rate**. The next rate in this list is then used:
+**To remove your own rate:** press **Use TNB's AFA Rate**. On the dashboard card, this button is called **Remove my own rate**. The next rate in this list is then used:
 
 1. Your own rate
 2. A rate from the webhook, or from a URL given to `fetch_afa_rate` or `fetch_all_rates`. **Auto Fetch Tariffs** replaces it
@@ -661,7 +661,7 @@ entities:
 ```
 
 ### Older Dashboard Template
-`dashboards/tnb_calculator_dashboard.yaml` still works. It is one view with plain lists and charts, and needs the [ApexCharts Card](https://github.com/RomRider/apexcharts-card) from HACS. If you renamed any sensors, change their entity IDs in it.
+`dashboards/tnb_calculator_dashboard.yaml` still works. It is one view with plain lists and charts, and needs the [ApexCharts Card](https://github.com/RomRider/apexcharts-card) from HACS. If you renamed any sensors, change their entity IDs in it. How to use it: see [dashboards/README.md](dashboards/README.md#older-dashboard).
 
 ### Automations
 

@@ -145,7 +145,7 @@ The integration reads the `afa_rate` field, which is negative for a rebate. The 
  - **Time of day**: e.g. `00:10:00`
  - **Day of month**: e.g. `1`
 
-The automation will call `tnb_calculator.fetch_afa_rate` monthly with the scraper URL and update the AFA rate automatically. Use the same address as in **AFA API URL**. The rate of another address is used before the one of your link, but **Auto Fetch Tariffs** replaces it.
+The automation will call `tnb_calculator.fetch_afa_rate` monthly with the scraper URL and update the AFA rate automatically. Use the same address as in **AFA API URL**. If you use a different address, its rate is used instead of your link's rate. The **Auto Fetch Tariffs** switch can replace it.
 
 ## Configuration
 

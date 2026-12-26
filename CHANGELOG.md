@@ -20,7 +20,11 @@ calculated as in 4.5.1. All entity IDs, their history and your totals stay.
 - **Did you set the rate with `set_afa_rate`?** If that rate is in use when you update, it becomes
   your own rate. It now stays until you remove it.
 - **Going back to 4.5.x later:** your totals stay. But if **Auto Fetch Tariffs** is on, 4.5.x loses
-  your own AFA rate and your link at its next fetch. The new cards do not work in 4.5.x.
+  your own AFA rate and your link at its next fetch. The link is also lost if the rate of another
+  URL, given to `fetch_afa_rate`, is in use at that time. The new cards do not work in 4.5.x. Their
+  dashboard resource stays and points to a missing file. To remove it, go to Settings > Dashboards,
+  open **Resources** in the three dots menu, and delete the line with `tnb-cards.js`. If you do not
+  see **Resources**, turn on **Advanced mode** in your user profile.
 
 ### Added
 - **Dashboard cards.** Seven cards come with the integration. You need nothing else from HACS:
@@ -31,6 +35,7 @@ calculated as in 4.5.1. All entity IDs, their history and your totals stay.
   - The rates card is only shown with Time of Use, and the solar card only with an export sensor.
   - When you pass the AFA limit, the red light around the house runs for about 3 seconds and then
     stops. The flag and a thin red border stay. You can turn off motion for each card.
+  - If a meter gives no reading for 15 minutes, the cards that use it turn pale and say since when.
 - **A ready dashboard:** `dashboards/tnb_calculator_cards.yaml`. Paste it once. The steps are in
   [dashboards/README.md](dashboards/README.md). You may need to reload the page in your browser once
   after the update.
@@ -43,6 +48,7 @@ calculated as in 4.5.1. All entity IDs, their history and your totals stay.
   own. It applies to the whole of the present billing cycle and to later ones, also in a new month,
   until you remove it. Closed cycles keep the rate they had.
 - **Use TNB's AFA Rate** (`button.tnb_calculator_use_tnb_afa_rate`): removes your own rate.
+  On the AFA rate card, the button is called **Remove my own rate**.
 
 ### Changed
 - **Entities are sorted into devices:** TNB Calculator, Bill, Energy, Today, Solar, and Rates & AFA.
@@ -56,12 +62,17 @@ calculated as in 4.5.1. All entity IDs, their history and your totals stay.
   5. the rates built into this version
 - **`reset_tariff_rates`** now also clears your own AFA rate and your link. As before, it clears your
   AFA threshold and needs `RESET` in its confirm field.
+- **`fetch_afa_rate` without a URL** now fetches from your saved link.
+- **`effective_url`** of the AFA API URL field is empty without a link. It named the default server
+  before, although TNB's own rate is used.
 - **No solar entities without solar:** new installs without an export sensor do not get them.
   Existing installs keep the ones they have.
 
 ### Fixed
 - **The AFA API URL field works.** The link is fetched when you save it and then once a week, also
   with Auto Fetch on. If a fetch fails, the last rate stays, and the `problem` attribute says why.
+- **`compare_with_bill`** shows the actual cost in the history at once, not at the next update.
+- **The log no longer shows the URL** that you give to `fetch_all_rates`. It can hold a password.
 
 ## [4.5.1] - 2026-12-26
 
