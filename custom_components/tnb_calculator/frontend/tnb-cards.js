@@ -28,17 +28,35 @@ export class Feed {
   #delay = FIRST_RETRY;
   #retry = null;
   #clock = null;
+  #peeking = new Set(); // Cards off the page that wait for the request that is under way.
+  #asked = 0;
 
   /** A card on the page got a new hass. */
   see(hass, card) {
-    const back = hass.connected !== false && this.#hass?.connected === false;
-    this.#hass = hass;
     this.cards.add(card);
     // Data turns old, and the sun moves, without anything new from Home Assistant.
     this.#clock ??= setInterval(() => this.#render(), MINUTE);
+    if (!this.#take(hass)) this.#plan();
+  }
+
+  /**
+   * A card off the page got a new hass. It may be dropped at any time without a word,
+   * so it gets no timer, and is only held until the answer is there.
+   */
+  peek(hass, card) {
+    // Without a timer to try again, its own updates have to do that.
+    if (!this.#take(hass) && !this.#ok && Date.now() - this.#asked >= MINUTE) this.load();
+    if (this.#busy) this.#peeking.add(card);
+  }
+
+  /** Use a new hass, and ask when it says that there is something new. */
+  #take(hass) {
+    const back = hass.connected !== false && this.#hass?.connected === false;
+    this.#hass = hass;
     if (back) this.#delay = FIRST_RETRY;
-    if (back || this.#read === null || this.#stamp() !== this.#read) this.load();
-    else this.#plan();
+    const news = back || this.#read === null || this.#stamp() !== this.#read;
+    if (news) this.load();
+    return news;
   }
 
   leave(card) {
@@ -55,6 +73,7 @@ export class Feed {
     clearTimeout(this.#retry);
     this.#retry = null;
     this.#busy = true;
+    this.#asked = Date.now();
     const hass = this.#hass;
     try {
       const entries = await hass.callWS({ type: "tnb_calculator/cards" });
@@ -73,11 +92,12 @@ export class Feed {
     const states = this.#failed ? "failed" : this.entries.map((entry) => entry.state).join();
     if (states !== this.#states) this.#delay = FIRST_RETRY;
     this.#states = states;
-    if (this.cards.size) {
-      if (this.#stamp() !== this.#read) this.load(); // Something came in meanwhile.
-      else this.#plan();
-    }
+    const waiting = [...this.#peeking];
+    if (this.#stamp() !== this.#read && (this.cards.size || waiting.length)) this.load(); // Something came in meanwhile.
+    else if (this.cards.size) this.#plan();
+    if (!this.#busy) this.#peeking.clear();
     this.#render();
+    for (const card of waiting) card.render();
   }
 
   /** The states that change with each update. */
@@ -87,10 +107,13 @@ export class Feed {
       (entities.last_update ? [entities.last_update] : Object.values(entities)).map((id) => hass.states[id]?.state)).join();
   }
 
+  get #ok() {
+    return !this.#failed && this.entries?.length > 0 && this.entries.every((entry) => entry.state === "ok");
+  }
+
   /** Ask again later, less and less often, for as long as something is not ok. */
   #plan() {
-    const ok = !this.#failed && this.entries?.length && this.entries.every((entry) => entry.state === "ok");
-    if (ok || this.#busy || this.#retry !== null) return;
+    if (this.#ok || this.#busy || this.#retry !== null) return;
     this.#retry = setTimeout(() => this.load(), this.#delay);
     this.#delay = Math.min(this.#delay * 2, MINUTE);
   }
@@ -126,7 +149,7 @@ const CSS = `
     --radius: var(--ha-card-border-radius, 12px); --border: var(--ha-card-border-width, 1px);
     --gold: #8a5a00; --blue: #1f5fbf; --orange: #b23c17; --red: #b3151f; --amber: #8a5a00;
     --track: #dfe4e9; --tank: #52606d;
-    display: block; position: relative; height: 100%; box-sizing: border-box;
+    display: block; position: relative; height: 100%; box-sizing: border-box; container-type: inline-size;
     color: var(--primary-text-color); font-size: 14px; line-height: 1.45; font-variant-numeric: tabular-nums;
   }
   ha-card.dark {
@@ -172,7 +195,7 @@ export class TnbCard extends HTMLElement {
   static content = "";
   static css = "";
   static size = 5; // In rows of 50 px, for the masonry view.
-  static minColumns = 6; // Of 12, for the sections view.
+  static minColumns = 9; // Of 12, for the sections view. On a phone that is about 230 to 280 px.
   static hiddenWords = ""; // Said in the dashboard editor by a card that shows() hides.
 
   static get markup() {
@@ -189,7 +212,7 @@ export class TnbCard extends HTMLElement {
   }
 
   feed = FEED;
-  // Home Assistant takes a hidden card off the page unless it has this. Then it could never come back.
+  // Keeps a hidden card on the page from Home Assistant 2025.4. Older versions take it off, see #active().
   connectedWhileHidden = true;
   visible = false; // Any part of it on the screen, in a tab that is shown.
   seen = false; // Enough of it to notice.
@@ -211,7 +234,7 @@ export class TnbCard extends HTMLElement {
 
   // ---- for each card to fill in ----
 
-  /** Write the data. `ctx` is { data, settings, states, now, zone }. */
+  /** Write the data. `ctx` is { data, settings, entities, states, now, zone }. */
   fill() {}
 
   /** The entities whose live states fill() uses. */
@@ -236,8 +259,8 @@ export class TnbCard extends HTMLElement {
 
   set hass(hass) {
     this.#hass = hass;
-    if (!this.#connected) return;
-    this.feed.see(hass, this);
+    if (this.#connected) this.feed.see(hass, this);
+    else if (this.hidden) this.feed.peek(hass, this);
     this.render();
   }
 
@@ -291,9 +314,17 @@ export class TnbCard extends HTMLElement {
 
   // ---- drawing ----
 
+  /**
+   * On the page, or taken off it because it hid itself. Home Assistant before 2025.4 does that, still sends
+   * hass and preview, and puts the card back when it is no longer hidden.
+   */
+  #active() {
+    return this.#connected || this.hidden;
+  }
+
   render() {
     const hass = this.#hass, config = this.#config;
-    if (!this.#connected || !hass || !config) return;
+    if (!this.#active() || !hass || !config) return;
     const now = new Date(), { entry, words } = choose(this.feed.entries, config);
     // Only these can change the card. Most changes in Home Assistant are of something else.
     const uses = [
@@ -326,7 +357,7 @@ export class TnbCard extends HTMLElement {
     this.shadowRoot.innerHTML = `<style>${CSS}${css}</style><ha-card role="group" aria-label="${title}">${markup}<div class="edge"></div></ha-card>`;
   }
 
-  #write({ title, data, settings }, now, hass) {
+  #write({ title, data, settings, entities }, now, hass) {
     if (this.#zone.name !== hass.config.time_zone) {
       this.#zone = { name: hass.config.time_zone, value: zoneOf(hass) };
     }
@@ -335,7 +366,7 @@ export class TnbCard extends HTMLElement {
     this.write("old", old ? core.lastUpdated(data.updated, now, zone) : "");
     this.write("who", several ? title : "");
     this.shadowRoot.querySelector("ha-card").setAttribute("aria-label", this.constructor.title + (several ? `, ${title}` : ""));
-    this.fill({ data, settings, states: hass.states, now, zone });
+    this.fill({ data, settings, entities, states: hass.states, now, zone });
   }
 
   /** Put plain text in the element with this data-t. Without text the element is hidden. */
@@ -383,10 +414,9 @@ const BREATH = 3000; // As long as the red's animation in tnb-scene.js.
 class HomeCard extends TnbCard {
   static title = "Home energy";
   static size = 10;
-  static minColumns = 9;
+  static minColumns = 12; // Below 280 px the words would cover the flag.
   static css = `
     ${scene.SCENE_CSS}
-    ha-card { container-type: inline-size; }
     .house, .about, .stats { --side: 16px; }
     .house {
       position: relative; overflow: hidden;
@@ -555,13 +585,13 @@ class BillCard extends TnbCard {
   static size = 10;
   static content = `<p class="total" data-t="total"></p><dl class="lines"></dl><p class="sub" data-t="note"></p>`;
   static css = `
-    .total { font-size: 44px; font-weight: 700; line-height: 1; }
+    .total { font-size: 34px; font-size: min(44px, 16cqw); font-weight: 700; line-height: 1; }
     .lines { display: flex; flex-direction: column; gap: 9px; font-size: 15px; }
     .lines dd { font-weight: 600; white-space: nowrap; }
     .line { --bar: #5b8fe0; }
-    .less { --bar: #8b96a3; }
+    .rebate { --bar: #8b96a3; }
     .credit { --bar: #f2b84b; }
-    .hot { --bar: #ff3b30; color: var(--red); }
+    .extra { --bar: #ff3b30; color: var(--red); }
     .track { height: 6px; margin-top: 3px; border-radius: 3px; background: var(--track); }
     .bar { height: 6px; border-radius: 3px; width: var(--size, 0%); background: var(--bar); transition: width .4s; }
   `;
@@ -571,10 +601,10 @@ class BillCard extends TnbCard {
     this.write("side", core.cycleText(data.cycle));
     this.write("total", core.money(data.bill.total));
     this.write("note", core.billNote(data));
-    this.list(this.shadowRoot.querySelector(".lines"), LINE, rows, (node, { name, value, hot }) => {
+    this.list(this.shadowRoot.querySelector(".lines"), LINE, rows, (node, { name, value, kind }) => {
       node.querySelector("dt").textContent = name;
       node.querySelector("dd").textContent = core.money(value);
-      node.setAttribute("class", `line ${hot ? "hot" : value >= 0 ? "" : /credit/i.test(name) ? "credit" : "less"}`);
+      node.setAttribute("class", `line ${kind}`);
       node.querySelector(".bar").style.setProperty("--size", `${most ? round(Math.abs(value) / most * 100) : 0}%`);
     });
   }
@@ -586,7 +616,7 @@ class RatesCard extends TnbCard {
   static title = "Today's rates";
   static size = 3;
   static hiddenWords = "This card needs the Time of Use tariff. Without it, the card is hidden on the dashboard.";
-  static content = `<div><div class="day" role="img"><div class="bands"><span class="band">Off-peak</span><span class="band peak" data-t="peak"></span></div>
+  static content = `<div><div class="day" role="img"><div class="bands"><span class="band">Off-peak</span><span class="band middle" data-t="middle"></span></div>
     <div class="now"></div></div><div class="hours sub" aria-hidden="true"><span>12 AM</span><span>2 PM</span><span>10 PM</span></div></div>`;
   static css = `
     .day { position: relative; padding-top: 12px; color: #fff; }
@@ -594,6 +624,7 @@ class RatesCard extends TnbCard {
       font-size: 13px; font-weight: 600; line-height: 34px; text-align: center; background: #2c4a78; }
     .band { padding: 0 5px; }
     .peak { background: #c2482c; }
+    .unknown { background: #5d6875; }
     .left { text-align: left; }
     .right { text-align: right; }
     .now { position: absolute; top: 4px; bottom: -4px; left: var(--now, 0%); width: 4px; margin-left: -2px; border-radius: 2px;
@@ -602,6 +633,8 @@ class RatesCard extends TnbCard {
     .hours span { position: absolute; left: 0; }
     .hours span + span { left: 58.33%; transform: translateX(-50%); }
     .hours span + span + span { left: 91.67%; }
+    /* "Peak" has to fit beside the mark of now, in a third of the width. */
+    @container (max-width: 290px) { .bands { font-size: 11px; } .band { padding: 0 2px; } }
   `;
 
   shows(data) {
@@ -611,7 +644,8 @@ class RatesCard extends TnbCard {
   fill({ data, now, zone }) {
     const today = core.ratesToday(data, now, zone);
     this.write("side", today.line);
-    this.write("peak", today.free ? "" : "Peak");
+    this.write("middle", { peak: "Peak", unknown: "?", "off-peak": "" }[today.middle]);
+    for (const kind of ["peak", "unknown"]) this.shadowRoot.querySelector(".middle").classList.toggle(kind, today.middle === kind);
     // Each word stands in the middle of its band, or beside the mark of now when that is there.
     [...this.shadowRoot.querySelectorAll(".band")].forEach((band, i) => {
       const past = today.now - [29.2, 75][i];
@@ -620,7 +654,11 @@ class RatesCard extends TnbCard {
     });
     this.shadowRoot.querySelector(".now").style.setProperty("--now", `${today.now}%`);
     this.shadowRoot.querySelector(".day").setAttribute("aria-label",
-      today.free ? "Off-peak all day." : "Peak from 2 PM to 10 PM, off-peak before and after.");
+      {
+        peak: "Peak from 2 PM to 10 PM, off-peak before and after.",
+        "off-peak": "Off-peak all day.",
+        unknown: "Off-peak before 2 PM and after 10 PM. The hours between are not known yet.",
+      }[today.middle]);
   }
 }
 
@@ -628,11 +666,12 @@ class RatesCard extends TnbCard {
 
 const LABELS = { entry: "Home to show", motion: "Motion" };
 
-/** The settings of every card. The entry is only asked for when there is a choice. */
-export function editorSchema(entries) {
+/** The settings of every card. The entry is only asked for when there is a choice, or when the chosen one is gone. */
+export function editorSchema(entries, chosen) {
+  const gone = entries.length && chosen && !entries.some((entry) => entry.entry_id === chosen);
   const options = entries.map((entry) => ({ value: entry.entry_id, label: entry.title }));
   return [
-    ...(entries.length > 1 ? [{ name: "entry", selector: { select: { mode: "dropdown", options } } }] : []),
+    ...(entries.length > 1 || gone ? [{ name: "entry", selector: { select: { mode: "dropdown", options } } }] : []),
     { name: "motion", selector: { boolean: {} } },
   ];
 }
@@ -674,7 +713,7 @@ class CardEditor extends HTMLElement {
     const filled = JSON.stringify([entries.map((e) => [e.entry_id, e.title]), entry, motion]);
     if (filled === this.#filled) return;
     this.#filled = filled;
-    this.#form.schema = editorSchema(entries);
+    this.#form.schema = editorSchema(entries, entry);
     this.#form.data = { entry: entry ?? entries[0]?.entry_id, motion: motion !== false && motion !== "off" };
   }
 

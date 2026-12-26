@@ -71,12 +71,12 @@ export function flow({ data, settings, states }) {
   return { grid, solar, home, dir: whole > 0 ? "in" : whole < 0 ? "out" : null };
 }
 
-/** Weekday and hour of a time in Home Assistant's time zone, not the browser's. */
+/** Date, weekday and hour of a time in Home Assistant's time zone, not the browser's. */
 function local(date, timeZone) {
   const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
-    timeZone, hourCycle: "h23", weekday: "short", hour: "numeric", minute: "numeric", second: "numeric",
+    timeZone, hourCycle: "h23", weekday: "short", year: "numeric", month: "2-digit", day: "2-digit", hour: "numeric", minute: "numeric", second: "numeric",
   }).formatToParts(date).map((p) => [p.type, p.value]));
-  return { day: parts.weekday, hour: Number(parts.hour) + Number(parts.minute) / 60 + Number(parts.second) / 3600 };
+  return { date: `${parts.year}-${parts.month}-${parts.day}`, day: parts.weekday, hour: Number(parts.hour) + Number(parts.minute) / 60 + Number(parts.second) / 3600 };
 }
 
 /** The time on the drawing's clock, where the sun rises at 7 and sets at 19.3. */
@@ -116,12 +116,17 @@ function why(data, now, timeZone) {
 
 const capital = (text) => text[0].toUpperCase() + text.slice(1);
 
-/** Today's peak and off-peak: what is now, how far the day has gone in %, and whether it has no peak. */
+/**
+ * Today's peak and off-peak by the clock: what is now, how far the day has gone in %, and what 2 PM to 10 PM is.
+ * From the data comes only whether its day has a peak. About another day it says nothing.
+ */
 export function ratesToday(data, now, timeZone) {
+  const { date, hour } = local(now, timeZone), between = hour >= 14 && hour < 22;
+  const today = data.updated.slice(0, 10) === date;
   return {
-    line: capital(why(data, now, timeZone)),
-    now: Math.round(local(now, timeZone).hour / 24 * 1000) / 10,
-    free: Boolean(data.free_day),
+    line: today ? capital(why({ ...data, peak_now: between }, now, timeZone)) : between ? "Not updated today yet" : "Off-peak now",
+    now: Math.round(hour / 24 * 1000) / 10,
+    middle: !today ? "unknown" : data.free_day ? "off-peak" : "peak",
   };
 }
 
@@ -203,21 +208,22 @@ export function afaText(data) {
   return { value: fixed(rate), line: lines[source] ?? "", own };
 }
 
-/** The bill, line by line. `hot` marks what passing the limit costs. */
+/** The bill, line by line. `kind` is "charge", "rebate", "credit", or "extra" for what passing the limit costs. */
 export function billRows(data) {
   const bill = data.bill;
-  const row = (name, value, cost = false) => ({ name, value, hot: cost && data.over && value > 0 });
+  const row = (name, value, kind = "charge") => ({ name, value, kind: value < 0 && kind !== "credit" ? "rebate" : kind });
+  const extra = (name, value) => row(name, value, data.over && value > 0 ? "extra" : "charge");
   // After the export sensor is removed, the running cycle's credit still counts, so it keeps a line.
   const credit = data.export ? "Solar credit" : bill.solar_credit ? "Credit from earlier this cycle" : null;
   return [
     row("Energy", bill.energy),
     row("Capacity and network", bill.capacity_network),
     row("Efficiency rebate", bill.incentive),
-    ...(credit ? [row(credit, bill.solar_credit)] : []),
+    ...(credit ? [row(credit, bill.solar_credit, "credit")] : []),
     row("KWTBB", bill.kwtbb),
-    row("AFA", bill.afa, true),
-    row("Retail charge", bill.retail, true),
-    row("Service tax", bill.service_tax, true),
+    extra("AFA", bill.afa),
+    extra("Retail charge", bill.retail),
+    extra("Service tax", bill.service_tax),
   ];
 }
 
@@ -233,12 +239,9 @@ export const isOld = (updated, now) => now - new Date(updated) > HOUR;
 
 /** `updated` carries Home Assistant's offset, so its own date and time are the ones to show. */
 export function lastUpdated(updated, now, timeZone) {
-  const today = new Intl.DateTimeFormat("en-CA", {
-    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
-  }).format(now);
   const [hour, minute] = updated.slice(11, 16).split(":");
   const time = `${hour % 12 || 12}:${minute} ${hour < 12 ? "AM" : "PM"}`;
-  return `Last updated ${updated.slice(0, 10) === today ? "today" : `on ${dateText(updated)}`} at ${time}`;
+  return `Last updated ${updated.slice(0, 10) === local(now, timeZone).date ? "today" : `on ${dateText(updated)}`} at ${time}`;
 }
 
 /** When the red breathes: at first sight above the limit and when the limit is passed, never on an update. */
