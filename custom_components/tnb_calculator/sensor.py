@@ -1890,9 +1890,10 @@ class TNBDataCoordinator(DataUpdateCoordinator):
     def _take_readings(self, now: datetime, only_moved: bool = False) -> None:
         """Read each meter, and add its new energy to the days and cycles it was used in.
 
-        With only_moved, a meter keeps its state unless its baseline moves.
-        Otherwise the reading would be one of the checks, minutes apart, that
-        confirm a jump or a reset.
+        With only_moved, a meter keeps its state unless its baseline moves, so a
+        reading that only repeats a jump or a reset does not count as one of the
+        checks, minutes apart, that confirm it. When the baseline moves, the new
+        state is kept, and the reading does count as one of those checks.
         """
         with self._all_or_nothing():
             self._count_readings(now, only_moved)
@@ -2750,7 +2751,13 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         return bool(self._api_key) and self._is_holiday_date(timestamp.date())
 
     def _is_holiday_date(self, day: date) -> bool:
-        """Check a date in the cache, which holds this year and the previous one."""
+        """Return True for 1 January, or a date in the holiday cache.
+
+        1 January is fixed, so it does not wait for a successful fetch. The
+        cache holds this year and the previous one.
+        """
+        if (day.month, day.day) == (1, 1):
+            return True
         return self._holiday_cache.get(day.isoformat(), False)
 
     def _calculate_costs(

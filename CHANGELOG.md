@@ -51,6 +51,7 @@ again with the new rules. Months that are already closed are not.
 - **Changing the billing day never resets your totals at once.** The present cycle ends the day before
   the new day next comes, or at its normal end if that is earlier.
 - **Predictions, daily averages and Days Until Reset** follow your real billing cycle.
+- **1 January is off-peak even if the holiday list could not be fetched.**
 
 ### Added
 - **AFA Threshold** (`number.tnb_calculator_afa_threshold`): shows the limit in use. It changes by
@@ -75,6 +76,8 @@ again with the new rules. Months that are already closed are not.
   advice also follow the limit.
 - **Billing Start Day** is changed in Configure. The entity only shows it, and is now under Diagnostics.
 - **Units:** only meters in kWh, Wh or MWh can be chosen. Others, such as GWh and MJ, are refused.
+- **Net Energy's long-term statistics** show one step after the update, because negative values were
+  ignored before; import and export statistics are not affected.
 - **Tariff server 3.1.1** (`tnb-afa-scraper`, a separate service): keeps its saved rates when a fetch
   fails, `/refresh` contacts TNB at most once in 10 minutes, and `/debug` is off by default.
 

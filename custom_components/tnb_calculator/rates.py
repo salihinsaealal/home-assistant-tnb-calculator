@@ -255,8 +255,8 @@ def _js_object(text: str, name: str, entry: str) -> list[re.Match[str]]:
 def parse_rates_js(text: str) -> Published:
     """Read the confirmed rates and the protection period from TNB's rates.js.
 
-    A rate is confirmed when its comment is empty or "update-monthly". Any other
-    comment, such as "forecast", leaves it out.
+    A rate is confirmed when its comment is empty or "update-monthly", with or
+    without a leading "*". Any other comment, such as "forecast", leaves it out.
     """
     afa: dict[str, float] = {}
     unconfirmed: set[str] = set()
@@ -269,7 +269,7 @@ def parse_rates_js(text: str) -> Published:
         if month in afa or month in unconfirmed:
             raise ValueError(f"Two rates for {month}")
         rate = _afa_rate(float(match["rate"]))
-        if (match["comment"] or "").strip().lower() in ("", "update-monthly"):
+        if (match["comment"] or "").strip().lstrip("*").strip().lower() in ("", "update-monthly"):
             afa[month] = rate
         else:
             unconfirmed.add(month)
