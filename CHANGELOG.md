@@ -2,6 +2,75 @@
 
 All notable changes to TNB Calculator will be documented in this file.
 
+## [4.5.1] - 2026-12-26
+
+**Your costs will change after this update, because the old ones were wrong.** Example for
+800 kWh in December 2026 (ToU: 240 kWh peak, 560 kWh off-peak):
+
+| Tariff | 4.5.0 | 4.5.1 |
+|---|---|---|
+| General (non-ToU) | RM345.88 | RM328.62 |
+| ToU, if 4.5.0 had the current AFA rate | RM386.64 | RM317.46 |
+| ToU, if 4.5.0 still used its built-in January AFA rate | RM309.66 | RM317.46 |
+
+So some bills go down and some go up. The current billing cycle is worked out
+again with the new rules. Months that are already closed are not.
+
+### Before you update
+- **Home Assistant 2024.12 or newer is required.**
+- **Meters in Wh or MWh:** counting starts again from the present reading, because 4.5.0 did not
+  convert these units. Totals recorded so far are not corrected. You can correct the current cycle
+  with `set_import_energy_values` (and `set_export_energy_values` for solar).
+- **Set the AFA rate yourself, or fetch it from your own server?** That rate still wins over TNB's.
+  Run `reset_tariff_rates` once, and stop any automation that sets it, to follow TNB automatically.
+
+### Fixed
+- **AFA, the RM10 retail charge and service tax start at the right usage.** TNB's limit is 800 kWh
+  from 1 September to 31 December 2026, and 600 kWh before and after that. Exactly 800 kWh is still
+  free of all three. **The limit for 2027 is not confirmed.** Until TNB announces it, 600 kWh is used.
+- **AFA follows each month's rate**, instead of January's rate all year.
+- **General tariff:** now includes AFA, and the higher energy rate above 1,500 kWh.
+- **ToU:** service tax is charged only on usage above the limit, and KWTBB no longer includes AFA
+  or the RM10.
+- **Billing cycles over a month end** use the rate and limit of each month.
+- **Solar credit** uses the same energy rate as your import, so the higher one above 1,500 kWh.
+  This rule has not been checked against a real solar bill. If yours differs, please open an issue.
+- **Totals no longer freeze after a restart** (#8). Outages, restarts and meter glitches do not stop
+  recording or add false energy. If your totals were frozen, counting starts again after the update,
+  but usage missed before it may have to be added with `adjust_import_energy_values`.
+- **Monthly peak and off-peak** now follow when the energy was used, not when the reading arrived.
+- **Today's figures** leave out yesterday's part of a gap that ran past midnight.
+- **Configure opens again** on current Home Assistant (#7). The export meter and the Calendarific key
+  can now be cleared there.
+- **Changing the billing day never resets your totals at once.** The present cycle ends the day before
+  the new day next comes, or at its normal end if that is earlier.
+- **Predictions, daily averages and Days Until Reset** follow your real billing cycle.
+
+### Added
+- **AFA Threshold** (`number.tnb_calculator_afa_threshold`): shows the limit in use. It changes by
+  itself, but you can also set it, for example when TNB announces 2027. Your value applies from the
+  first day of the present month until you change it. `reset_tariff_rates` clears it.
+- **Notice for January:** Home Assistant shows one in Settings > Repairs while the 2027 limit is not
+  confirmed.
+- **Daily rate check:** AFA rates up to December 2026 are built in. The integration also reads TNB's
+  public rate file once a day, whether Auto Fetch is on or off. No user data is sent. For AFA and
+  the limit, the tariff server is now only a backup, used when TNB's file cannot be read.
+- **Replace your meter without losing data:** go to Configure and choose the new meter. Do not delete
+  the entry. Totals, history, NEM balance and settings are kept. If a jump notice is open, answer it
+  **before** you replace the meter, or that amount is dropped (it is written to the log). A meter
+  replaced before 4.5.1 is not recovered.
+
+### Changed
+- **Impossible jumps** now appear in Settings > Repairs, with **Count it** and **Ignore it**, instead
+  of as a notification. Later usage keeps counting while you decide. The "Accept Spike Reading"
+  button does the same as Ignore it.
+- **High Usage Alert** turns on 50 kWh below the limit (750 kWh now). Usage Tier and the savings
+  advice also follow the limit.
+- **Billing Start Day** is changed in Configure. The entity only shows it, and is now under Diagnostics.
+- **Units:** only meters in kWh, Wh or MWh can be chosen. Others, such as GWh and MJ, are refused.
+- **Tariff server 3.1.1** (`tnb-afa-scraper`, a separate service): keeps its saved rates when a fetch
+  fails, `/refresh` contacts TNB at most once in 10 minutes, and `/debug` is off by default.
+
 ## [4.5.0] - 2026-07-14
 
 ### Added

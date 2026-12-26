@@ -18,7 +18,7 @@ CONF_REPLACED_EXPORT = "replaced_export"
 CONF_COUNTRY = "country"
 CONF_YEAR = "year"
 CONF_BILLING_START_DAY = "billing_start_day"
-CONF_VERSION = "4.5.0"
+CONF_VERSION = "4.5.1"
 
 # Tariff defaults (can be overridden via service)
 DEFAULT_RETAILING_CHARGE = 10.0    # MYR fixed charge for usage above the AFA threshold

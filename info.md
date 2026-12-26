@@ -16,11 +16,25 @@ A Home Assistant integration to calculate your TNB (Tenaga Nasional Berhad) elec
 
 - **Automatic ToU Detection**: Simply provide your Calendarific API key to enable Time of Use calculations
 - **Peak/Off-Peak Splitting**: Integration automatically splits your import energy into peak (2PM-10PM weekdays) and off-peak (10PM-2PM + weekends + holidays) based on TNB schedule
-- **Monthly Reset**: Automatically resets on the 1st of each month to match TNB billing cycle
+- **Monthly Reset**: Automatically resets on your billing start day (the 1st, unless you change it) to match your TNB billing cycle
 - **Holiday Detection**: Uses Calendarific API to identify Malaysian public holidays for accurate off-peak rates
 - **Persistent Storage**: Monthly data survives Home Assistant restarts, integration updates, and delete/re-add operations
 - **Smart Meter Reset Handling**: Automatically detects and handles daily/monthly meter resets
-- **Verified Accuracy**: Calculations match TNB tariff templates exactly for both ToU and non-ToU
+- **Follows TNB's Calculator**: Bills are worked out the way TNB's own online calculator does it, for both ToU and non-ToU
+
+## What's New in v4.5.1
+
+### ✅ Correct bills, and recording that does not stop
+
+**Your costs will change after this update, because the old ones were wrong.** At 800 kWh in December 2026, the general tariff goes from RM345.88 to RM328.62. ToU (240 kWh peak) goes to RM317.46, from RM386.64 with the current AFA rate or RM309.66 with v4.5.0's built-in January rate. So some bills go up. Closed months are not recalculated.
+
+- **Right usage limit** — AFA, the RM10 retail charge and service tax apply only above 800 kWh until 31 December 2026. After that 600 kWh is used, but the limit for 2027 is not confirmed.
+- **Right AFA rate every month** — Built in, and checked daily against TNB's public rate file. No user data is sent.
+- **Outages and restarts** — They no longer freeze totals or add false energy. Impossible jumps appear in Settings > Repairs.
+- **New meter?** — Choose it in Configure and keep your data. Do not delete the entry. Answer any open jump notice first.
+- **Configure works again** on current Home Assistant.
+
+**Before you update:** Home Assistant 2024.12 or newer is required. Meters in Wh or MWh start from a new baseline; correct old totals with `set_import_energy_values`. Solar credit has not been checked against a real solar bill.
 
 ## What's New in v4.5.0
 
@@ -64,9 +78,11 @@ A Home Assistant integration to calculate your TNB (Tenaga Nasional Berhad) elec
 3. Either create a dedicated dashboard with the file content or merge its `views:` block with an existing dashboard.
 4. Adjust entity IDs only if you renamed the default sensors.
 
-## Optional: Automatic AFA Rate Updates
+## Optional: Your Own AFA Rate Server
 
-You can keep the Additional Fuel Adjustment (AFA) rate in sync with TNB's website using:
+You normally do not need this. TNB's Automatic Fuel Adjustment (AFA) rates are built in, and the integration checks TNB's public rate file every day.
+
+If you prefer your own server, its rate is used instead of TNB's until you run `reset_tariff_rates`:
 
 - **External scraper service** (FastAPI + Playwright) in `tnb-afa-scraper/`
 - **Automation blueprint** in `blueprints/automation/tnb_calculator/auto_update_afa_rate.yaml`
@@ -83,10 +99,10 @@ Example response:
 
 ```json
 {
-  "afa_rate": 0.0891,
-  "afa_rate_raw": -0.0891,
-  "effective_date": "2025-11-01",
-  "last_scraped": "2025-11-28T10:18:14.908641"
+  "afa_rate": 0.0379,
+  "afa_rate_raw": 0.0379,
+  "effective_date": "2026-12-01",
+  "last_scraped": "2026-12-26T06:00:00"
 }
 ```
 
@@ -123,10 +139,11 @@ The automation will call `tnb_calculator.fetch_afa_rate` monthly with the scrape
 ## Requirements
 
 ### Required:
-- Import energy sensor (kWh) - tracks your total electricity consumption
+- Home Assistant 2024.12 or newer
+- Import energy sensor (kWh, Wh or MWh) - tracks your total electricity consumption
 
 ### Optional:
-- Export energy sensor (kWh) - for solar users
+- Export energy sensor (kWh, Wh or MWh) - for solar users
 - Calendarific API key (free) - for Time of Use calculations
 
 ## Sensor Entities
@@ -142,7 +159,8 @@ After setup, these sensors will be created:
 
 ### Status & Automation
 - **Period Status**: Peak/Off-Peak indicator
-- **Usage Tier**: Billing tier (Below 600 kWh, 600-1500 kWh, Above 1500 kWh)
+- **Usage Tier**: Billing tier, based on the AFA threshold (for example Below 800 kWh, 800-1500 kWh, Above 1500 kWh)
+- **AFA Threshold**: The usage limit for AFA, the RM10 retail charge and service tax. It follows TNB, or you can set it
 - **Peak Period/Holiday Today**: Binary sensors for automations
 
 ### Diagnostic Sensors
@@ -158,6 +176,6 @@ After setup, these sensors will be created:
 ## Support
 
 For issues or questions:
-1. Check the [troubleshooting guide](https://github.com/salihinsaealal/home-assistant-tnb-calculator/blob/main/troubleshooting.md)
+1. Check the [troubleshooting guide](https://github.com/salihinsaealal/home-assistant-tnb-calculator/blob/master/troubleshooting.md)
 2. Review Home Assistant logs for error messages
 3. [Open an issue](https://github.com/salihinsaealal/home-assistant-tnb-calculator/issues) on GitHub

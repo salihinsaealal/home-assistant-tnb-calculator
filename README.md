@@ -18,7 +18,37 @@ Supports both Time of Use (ToU) and non-ToU tariffs with accurate monthly billin
 
 ---
 
-## What's New in v4.5.0
+## What's New in v4.5.1
+
+### Correct bills, and recording that does not stop
+
+**Your costs will change after this update, because the old ones were wrong.** Example for 800 kWh in December 2026 (ToU: 240 kWh peak, 560 kWh off-peak):
+
+| Tariff | v4.5.0 | v4.5.1 |
+|---|---|---|
+| General (non-ToU) | RM345.88 | RM328.62 |
+| ToU, with the current AFA rate in v4.5.0 | RM386.64 | RM317.46 |
+| ToU, with v4.5.0's built-in January AFA rate | RM309.66 | RM317.46 |
+
+So some bills go down and some go up. Closed months are not recalculated.
+
+- **Right usage limit** — AFA, the RM10 retail charge and service tax apply only above 800 kWh until 31 December 2026. After that 600 kWh is used, but **the limit for 2027 is not confirmed**. See it or change it with the new `number.tnb_calculator_afa_threshold`.
+- **Right AFA rate every month** — Rates are built in, and TNB's public rate file is read once a day. No user data is sent.
+- **Outages and restarts** — They no longer freeze your totals or add false energy. Impossible jumps now appear in Settings > Repairs, where you choose **Count it** or **Ignore it**.
+- **New meter?** — Choose it in Configure and keep all your data. Do not delete the entry. Answer any open jump notice first.
+- **Configure works again** — You can also clear the export meter or the Calendarific key, and a new billing day no longer resets your totals.
+
+**Before you update:**
+
+- Home Assistant 2024.12 or newer is required.
+- Meters in Wh or MWh start counting again from the present reading. Correct old totals with `set_import_energy_values`.
+- An AFA rate that you set yourself, or fetch from your own server, still wins over TNB's. Run `reset_tariff_rates` to follow TNB automatically.
+- Solar credit has not been checked against a real solar bill.
+
+All changes are in the [changelog](CHANGELOG.md).
+
+<details>
+ <summary><strong>v4.5.0 release notes</strong></summary>
 
 ### Better spike visibility, instant fix button
 
@@ -28,6 +58,8 @@ Supports both Time of Use (ToU) and non-ToU tariffs with accurate monthly billin
 - **HA notification alert** — When a spike is first detected, a persistent notification banner appears in your Home Assistant with details on which sensor is blocked and what to do. Auto-dismisses when resolved.
 - **Button now works instantly** — Previously, pressing "Accept Spike Reading" took up to 5 minutes to take effect. Now the integration reloads immediately — sensors update right away.
 - **Smarter button** — The "Accept Spike Reading" button is greyed out when nothing is wrong, and only becomes active when a spike is actually blocking data. No more wondering if you should press it.
+
+</details>
 
 <details>
  <summary><strong>v4.4.9 release notes</strong></summary>
@@ -129,7 +161,7 @@ Major improvements to the AFA optimization sensors:
   - If extra kWh isn't worth it (`normal`/`expensive`), the sensor stays at your current usage.
 
 - **New `stay_put` Zone**
-  - When you're near the 550-600 kWh band but extra kWh isn't good value, zone becomes `stay_put`.
+  - When you're near the 550-600 kWh band (since v4.5.1: the last 50 kWh below the AFA threshold) but extra kWh isn't good value, zone becomes `stay_put`.
   - Clear messaging: "No value in adding kWh."
 
 - **Normalized Attribute Keys**
@@ -148,7 +180,7 @@ The AFA optimization sensors now use a **practical, rate-based approach** to hel
 
 - **Recommended Target Import** (not theoretical minimum)
   - `sensor.tnb_calculator_ideal_import_kwh`
-  - Now shows a practical target in the 550-600 kWh range based on lowest marginal cost.
+  - Now shows a practical target in the 550-600 kWh range (since v4.5.1: near the AFA threshold) based on lowest marginal cost.
   - Target is always **>= your current import** (no impractical "use 0 kWh" suggestions).
   - Attributes include: `avg_rate_now`, `avg_rate_target`, `marginal_rate_to_target`, and both ToU/non-ToU metrics.
 
@@ -265,11 +297,12 @@ The AFA optimization sensors now use a **practical, rate-based approach** to hel
 
 - **Automatic ToU Detection**: Simply provide your Calendarific API key to enable Time of Use calculations
 - **Peak/Off-Peak Splitting**: Integration automatically splits your import energy into peak (2PM-10PM weekdays) and off-peak (10PM-2PM + weekends + holidays) based on TNB schedule
-- **Monthly Reset**: Automatically resets on the 1st of each month to match TNB billing cycle
+- **Monthly Reset**: Automatically resets on your billing start day (the 1st, unless you change it) to match your TNB billing cycle
 - **Holiday Detection**: Uses Calendarific API to identify Malaysian public holidays for accurate off-peak rates
 - **Persistent Storage**: Monthly data survives Home Assistant restarts, integration updates, and delete/re-add operations
+- **Automatic AFA Rates**: Uses TNB's AFA rate for each month and checks for new ones every day
 - **Smart Meter Reset Handling**: Automatically detects and handles daily/monthly meter resets
-- **Verified Accuracy**: Calculations match TNB tariff templates exactly for both ToU and non-ToU
+- **Follows TNB's Calculator**: Bills are worked out the way TNB's own online calculator does it, for both ToU and non-ToU. Solar credit has not been checked against a real solar bill
 
 ## Services
 
@@ -345,10 +378,14 @@ Similar services available for export energy (solar users):
 - `tnb_calculator.set_export_energy_values`
 - `tnb_calculator.adjust_export_energy_values`
 
-**Note on calibration delays:**
-- Values update **immediately in storage**
-- Sensor display updates on next coordinator refresh (~5 minutes)
-- For instant refresh, reload the integration via Settings -> Devices & Services -> TNB Calculator -> Reload.
+The sensors show the new values at once.
+
+### AFA Rate and Threshold
+
+You normally do not need these. TNB's monthly AFA rates and usage limit are used automatically.
+
+- `tnb_calculator.set_afa_rate` - use your own AFA rate for every month, until you reset it
+- `tnb_calculator.reset_tariff_rates` - go back to TNB's rates and limit. This clears an AFA rate, fetched rates or an AFA threshold that you set
 
 ### Reset Storage
 
@@ -392,11 +429,20 @@ data:
   - With API key: Automatically enables ToU with peak/off-peak splitting
 4. Finish setup
 
+### Changing Settings Later
+
+Go to Settings > Devices & Services > TNB Calculator > Configure.
+
+- **Replaced your meter?** Choose the new one there. Do not delete the entry. Totals, history, NEM balance and settings are kept, and counting goes on from the new meter's present reading. If Settings > Repairs shows a jump on the old meter, answer it first, or that amount is dropped.
+- **No more solar or ToU?** Clear the export sensor or the Calendarific API key.
+- **Billing start day:** see [Custom Billing Cycles](#monthly-calculation--custom-billing-cycles).
+
 ## Requirements
 
 ### Required:
-- Import energy sensor (kWh) - tracks your total electricity consumption
-- Export energy sensor (kWh) - optional, for solar users
+- Home Assistant 2024.12 or newer
+- Import energy sensor (kWh, Wh or MWh) - tracks your total electricity consumption
+- Export energy sensor (kWh, Wh or MWh) - optional, for solar users
 
 ### Optional (for ToU):
 - Calendarific API key (free from calendarific.com)
@@ -432,10 +478,13 @@ After setup, these sensors will be created:
 ### Status & Automation Helpers
 - **Period Status**: Current time period (Peak/Off-Peak)
 - **Day Status**: Weekday/Weekend/Holiday
-- **Usage Tier**: Current billing tier (Below 600 kWh, 600-1500 kWh, Above 1500 kWh)
+- **Usage Tier**: Current billing tier, based on the AFA threshold (for example Below 800 kWh, 800-1500 kWh, Above 1500 kWh)
 - **Peak Period**: Binary sensor for automations (on during peak hours)
-- **High Usage Alert**: Binary sensor (on when approaching 600 kWh tier)
+- **High Usage Alert**: Binary sensor (on from 50 kWh below the AFA threshold)
 - **Holiday Today**: Binary sensor (on during public holidays)
+
+### Settings on the Device Page
+- **AFA Threshold**: The monthly usage up to which AFA, the RM10 retail charge and service tax do not apply. It follows TNB by itself, but you can set your own value
 
 ### Diagnostic Sensors
 - **Prediction Method**: Shows active prediction algorithm (Cost Trend or Hybrid)
@@ -447,11 +496,11 @@ After setup, these sensors will be created:
 
 ### Detailed Cost Sensors (ToU only):
 - **Generation Charge Peak/Off Peak**: Energy generation costs
-- **AFA Charge**: Additional facility charge
+- **AFA Charge**: Automatic Fuel Adjustment, a surcharge or a rebate
 - **Capacity Charge**: Grid capacity costs
 - **Network Charge**: Transmission and distribution costs
 - **Retailing Charge**: Retail service charge
-- **ICT Adjustment**: Information and communication technology adjustment
+- **ICT Adjustment**: Insentif Cekap Tenaga, a rebate for lower usage
 - **Service Tax**: Government service tax (8%)
 - **KWTBB Charge**: Kumpulan Wang Tenaga Boleh Baharu charge
 - **NEM Rebates**: Net energy metering rebates for solar export
@@ -461,30 +510,32 @@ After setup, these sensors will be created:
 ## How It Works
 
 ### Monthly Calculation & Custom Billing Cycles
-- **Custom Billing Start Day**: Set your TNB billing cycle start date (1-31) via the Billing Start Day number entity
-  - Changes take effect at the next billing cycle boundary
-  - Pending changes shown in `sensor.tnb_calculator_billing_start_day_status` (e.g., `"1 (-> 4 next cycle)"`)
+- **Custom Billing Start Day**: Set your TNB billing cycle start date (1-31) in Configure
+  - Nothing is reset at once. The present cycle ends the day before the new day next comes, or at its normal end if that is earlier, so that one cycle can be shorter
+  - Pending changes shown in `sensor.tnb_calculator_billing_start_day_status` (e.g., `"1 (→ 4 next cycle)"`)
   - Attributes expose `billing_start_day_active`, `billing_start_day_configured`, and `billing_start_day_pending`
 - Calculations reset automatically based on your configured billing start day
 - Peak/off-peak splitting is handled automatically by the integration based on time and holidays
 
 ### Cost Calculation
 - Uses official TNB tariff rates for Malaysia
-- Includes all charges: generation, capacity, network, service tax
-- Handles tiered pricing (first 600 kWh vs excess)
-- Calculates export credits for solar users
+- Includes all charges: generation, AFA, capacity, network, retail, ICT, service tax and KWTBB
+- **AFA threshold**: AFA, the RM10 retail charge and service tax apply only when a cycle's usage is above it. It is 800 kWh from 1 September to 31 December 2026, and 600 kWh otherwise. The value for 2027 is not confirmed, and a notice in Settings > Repairs says so from January until it is known
+- **AFA rate**: TNB's rate for each month. The integration reads TNB's public rate file once a day and sends no user data. Until TNB confirms a new month, the last confirmed rate is used
+- A billing cycle over a month end uses the rate and threshold of each month
+- The energy rate is higher when a cycle's usage is above 1,500 kWh
+- Calculates export credits for solar users, at the same energy rate as the import. This has not been checked against a real solar bill
 - ToU mode automatically splits import energy and applies appropriate rates and NEM rebates
 - NEM credits are capped at import base charges (KWTBB/Service Tax are never offset), so total cost never goes negative
 
 ### Smart Predictions
-- **Cost Trend Method**: Direct cost averaging - `(current_cost / days_elapsed) days_in_month`
-  - Example: MYR 3.00 over 4 days = MYR 0.75/day 30 = MYR 22.50 5%
-  - More accurate than kWh projection, especially early in the month
+- **Cost Trend Method**: Assumes your usage so far continues to the end of the billing cycle, and works out the bill for that usage
+  - Example: 100 kWh over 5 days of a 30-day cycle = 600 kWh, priced as a full bill
 - **Hybrid Method**: Weighted combination of cost trend + historical average (when 2+ months of data available)
-  - Early month (days 1-7): 30% trend, 70% history
-  - Mid month (days 8-20): 60% trend, 40% history
-  - Late month (days 21+): 80% trend, 20% history
-- **Confidence Levels**: High (3+ months), Medium (1-2 months), Low (no history)
+  - Early in the cycle (days 1-6): 30% trend, 70% history
+  - Middle of the cycle (days 7-20): 60% trend, 40% history
+  - Late in the cycle (days 21+): 80% trend, 20% history
+- **Confidence Levels**: High (3+ months of history), Medium (2 months, or less history after the first 6 days), Low (less history, days 1-6)
 
 ### Holiday Detection (ToU only)
 - Uses Calendarific API to check Malaysian holidays
@@ -509,7 +560,7 @@ You can add these sensors to your dashboard:
 ```yaml
 type: entities
 entities:
-  - entity: sensor.tnb_calculator_total_cost
+  - entity: sensor.tnb_calculator_total_cost_non_tou  # or total_cost_tou
   - entity: sensor.tnb_calculator_import_energy
   - entity: sensor.tnb_calculator_net_energy
 ```
@@ -552,13 +603,14 @@ action:
 alias: AFA Weird Zone Alert
 trigger:
   - platform: state
-    entity_id: binary_sensor.tnb_calculator_afa_weird_zone
+    entity_id: sensor.tnb_calculator_afa_weird_zone
     to: "on"
 action:
   - service: notify.mobile_app
     data:
       message: >
-        AFA weird zone detected! Using more electricity up to 600 kWh could actually 
+        AFA weird zone detected! Going just above
+        {{ states('number.tnb_calculator_afa_threshold') }} kWh could actually
         lower your bill. Current: {{ states('sensor.tnb_calculator_import_energy') }} kWh.
         Consider shifting some usage to this month.
 ```
@@ -568,14 +620,15 @@ action:
 alias: AFA Value Zone Alert
 trigger:
   - platform: state
-    entity_id: binary_sensor.tnb_calculator_afa_value_zone
+    entity_id: sensor.tnb_calculator_afa_value_zone
     to: "on"
 action:
   - service: notify.mobile_app
     data:
       message: >
-        AFA value opportunity! Extra kWh up to 600 kWh are very cheap 
-        ({{ state_attr('sensor.tnb_calculator_afa_explanation', 'avg_marginal_rate_myr_per_kwh') }} MYR/kWh).
+        AFA value opportunity! Extra kWh up to
+        {{ states('sensor.tnb_calculator_ideal_monthly_import') }} kWh are very cheap
+        ({{ state_attr('sensor.tnb_calculator_afa_explanation', 'marginal_rate_to_target_myr_per_kwh') }} MYR/kWh).
         Consider running heavy appliances this month.
 ```
 
@@ -607,16 +660,18 @@ action:
 ### Wrong Calculations
 - Double-check your tariff type (ToU vs non-ToU)
 - For ToU users, verify your Calendarific API key is working
-- Check if your energy sensors report in kWh
+- Check if your energy sensors report in kWh, Wh or MWh
+- Check that the AFA Threshold and your billing start day match your bill
+- If you set the AFA rate yourself, it is used until you run `reset_tariff_rates`
 
 ### Sudden Spikes or Meter Resets
-The integration includes automatic spike detection to prevent data corruption from:
-- **Sensor glitches**: Unrealistic sudden increases are filtered out
+- **Outages**: When your meter comes back, the energy used meanwhile is added and spread over the time it was away
 - **Meter resets**: Automatically detected and handled
-- **Threshold**: Changes exceeding 10 kWh per 5-minute interval are ignored
-- **Logging**: Check Home Assistant logs for warnings about detected spikes
+- **Impossible jumps**: A jump bigger than a home could normally use in that time (10 kWh, plus 15 kWh for each hour since the last change, up to 1,000 kWh) is set aside. Later usage keeps counting
 
-If you see warnings in the logs about spike detection, it means the integration protected your data from corruption. The baseline will be restored when your sensor returns to normal values.
+If the meter goes back to its old reading, the jump is dropped. If it stays for about 10 minutes, a notice appears in Settings > Repairs:
+- **Count it**: The energy was really used, for example during a long outage. It is added to your usage
+- **Ignore it**: It was a glitch. Only this jump is left out. The "Accept Spike Reading" button does the same
 
 ### Holiday Detection Not Working
 - Check your internet connection
@@ -641,6 +696,7 @@ This integration is open source. Feel free to modify and share.
 
 ## Version History
 
+- v4.5.1: Correct bills with dated AFA threshold and monthly AFA rates, daily TNB rate check, no more frozen totals, meter replacement, Configure fixed
 - v4.5.0: Spike indicator sensor, HA notification alert, instant fix button, smart button availability
 - scraper v3.1.0: rates.js direct fetch, fixed sign bug, daily schedule, non-blocking startup
 - v4.4.9: Smarter spike detection — time-aware recovery, auto-reset safety net, "Accept Spike Reading" button

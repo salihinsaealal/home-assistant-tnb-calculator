@@ -54,7 +54,7 @@ set_import_energy_values:
   description: |
     Set exact import energy values for calibration.
     
-    ⏱️ Note: Values update immediately in storage but sensor display has a delay. For instant sensor refresh, reload the integration.
+    ⏱️ The sensors show the new values at once.
   fields:
     import_total:
       name: Import Total (kWh)
@@ -117,7 +117,7 @@ set_export_energy_values:
   description: |
     Set exact export energy value for calibration.
     
-    ⏱️ Sensor values refresh automatically within ~5 minutes (coordinator interval). Use **Home Assistant → Developer Tools → Services → `homeassistant.update_entity`** or reload the integration for instant updates.
+    ⏱️ The sensors show the new values at once.
     
     Example: export_total: 250.5
   fields:
@@ -139,7 +139,7 @@ adjust_import_energy_values:
   description: |
     Apply offset adjustments (add/subtract) to import energy values.
     
-    ⏱️ Note: Values update immediately in storage but sensor display has a delay. For instant sensor refresh, reload the integration.
+    ⏱️ The sensors show the new values at once.
   fields:
     import_adjustment:
       name: Import Adjustment (kWh)
@@ -202,7 +202,7 @@ adjust_export_energy_values:
   description: |
     Apply offset adjustment (add/subtract) to export energy value.
     
-    ⏱️ Sensor values refresh automatically within ~5 minutes (coordinator interval). Use **Home Assistant → Developer Tools → Services → `homeassistant.update_entity`** or reload the integration for instant updates.
+    ⏱️ The sensors show the new values at once.
     
     Example: export_adjustment: -5.0
   fields:
@@ -229,7 +229,8 @@ set_afa_rate:
     💡 The AFA rate is applied to all usage of a billing cycle that is above the AFA threshold
     (800 kWh until 31 December 2026, see the AFA Threshold entity).
     
-    📝 Note: Use `fetch_afa_rate` or `fetch_all_rates` to get rates from API instead.
+    📝 Note: You normally do not need this. TNB's monthly rates are built in and checked every day.
+    A rate you set is used for every month until you run `reset_tariff_rates`.
     
     Example: afa_rate: 0.0891
   fields:
@@ -295,15 +296,16 @@ fetch_afa_rate:
   description: |
     Fetch only the AFA rate from the `/afa/simple` API endpoint.
     
-    📡 Use this for lightweight AFA-only updates.
+    📡 You only need this for your own rate server. TNB's monthly rates are built in and checked
+    every day. A rate from your own server is used instead of them, until you run `reset_tariff_rates`.
     
     Expected API response format:
     ```json
     {
-        "afa_rate": 0.0891,
-        "afa_rate_raw": -0.0891,
-        "effective_date": "2025-11-01",
-        "last_scraped": "2025-11-29T10:00:00"
+        "afa_rate": 0.0379,
+        "afa_rate_raw": 0.0379,
+        "effective_date": "2026-12-01",
+        "last_scraped": "2026-12-26T06:00:00"
     }
     ```
     

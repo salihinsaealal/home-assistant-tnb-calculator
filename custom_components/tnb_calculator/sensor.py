@@ -271,7 +271,7 @@ async def async_setup_entry(
         name=DEFAULT_NAME,
         manufacturer="Cikgu Saleh",
         model="TNB Calculator",
-        sw_version="4.5.0",
+        sw_version="4.5.1",
     )
 
     sensors = [
@@ -3630,7 +3630,7 @@ class TNBSensor(CoordinatorEntity, RestoreEntity, SensorEntity):
             "name": DEFAULT_NAME,
             "manufacturer": "Cikgu Saleh",
             "model": "TNB Calculator",
-            "sw_version": "4.5.0",
+            "sw_version": "4.5.1",
         }
 
     @property
