@@ -11,7 +11,8 @@ import secrets
 from pathlib import Path
 from typing import Any
 
-from homeassistant.components.http import StaticPathConfig
+from aiohttp import web
+from homeassistant.components.http import KEY_HASS, HomeAssistantView
 from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN
@@ -31,6 +32,33 @@ DATA_URL = f"{DOMAIN}_cards_url"
 _INJECTED = f"{DOMAIN}_cards_injected"
 _WARNED = f"{DOMAIN}_cards_warned"
 _LOCK = f"{DOMAIN}_cards_lock"
+
+
+class CardFiles(HomeAssistantView):
+    """Serve the card files, which a browser may keep for a month without asking.
+
+    Home Assistant's own static paths would say the same of a file that is not there,
+    as while an update replaces them, and a phone would remember that instead.
+    """
+
+    url = URL_PATH + "/{name:[a-z-]+[.]js}"
+    name = f"{DOMAIN}:cards"
+    requires_auth = False  # A script tag cannot sign in. There is nothing about the user in them.
+
+    async def get(self, request: web.Request, name: str) -> web.Response:
+        hass = request.app[KEY_HASS]
+        try:
+            body = await hass.async_add_executor_job((FOLDER / name).read_bytes)
+        except OSError:
+            return web.Response(status=404)
+        reply = web.Response(
+            body=body,
+            content_type="text/javascript",
+            charset="utf-8",
+            headers={"Cache-Control": "public, max-age=2678400", "Vary": "Accept-Encoding"},
+        )
+        reply.enable_compression()  # A quarter of the size, which counts on a slow phone.
+        return reply
 
 
 def _digest() -> str:
@@ -95,12 +123,11 @@ async def async_register_cards(hass: HomeAssistant) -> None:
             url = hass.data.get(DATA_URL)
             if url is None:
                 digest = await hass.async_add_executor_job(_digest)
-                await hass.http.async_register_static_paths(
-                    [StaticPathConfig(URL_PATH, str(FOLDER), cache_headers=False)]
-                )
-                # New at each start. While Home Assistant starts, the file is "not found", and a
-                # proxy such as Cloudflare can keep that answer for hours. tnb-cards.js gives
-                # the other files the same ending.
+                hass.http.register_view(CardFiles)
+                # The browser keeps them without asking. So the address has to be new at each
+                # start, also when the files are the same: while Home Assistant starts, the
+                # file is "not found", and a proxy such as Cloudflare can keep that answer
+                # for hours. tnb-cards.js gives the other files the same ending.
                 url = hass.data[DATA_URL] = f"{CARDS_FILE}?v={digest}-{secrets.token_hex(4)}"
 
             mode, resources = _lovelace(hass)
