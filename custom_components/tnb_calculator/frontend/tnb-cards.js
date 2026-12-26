@@ -234,7 +234,7 @@ export class TnbCard extends HTMLElement {
 
   // ---- for each card to fill in ----
 
-  /** Write the data. `ctx` is { data, settings, entities, states, now, zone }. */
+  /** Write the data. `ctx` is { entry, data, settings, entities, states, now, zone }, with `entry` the entry_id. */
   fill() {}
 
   /** The card's markup was just put in place, before fill(). The place to listen to its buttons. */
@@ -361,7 +361,7 @@ export class TnbCard extends HTMLElement {
     if (kind === "card") this.built();
   }
 
-  #write({ title, data, settings, entities }, now, hass) {
+  #write({ entry_id: entry, title, data, settings, entities }, now, hass) {
     if (this.#zone.name !== hass.config.time_zone) {
       this.#zone = { name: hass.config.time_zone, value: zoneOf(hass) };
     }
@@ -370,7 +370,7 @@ export class TnbCard extends HTMLElement {
     this.write("old", old ? core.lastUpdated(data.updated, now, zone) : "");
     this.write("who", several ? title : "");
     this.shadowRoot.querySelector("ha-card").setAttribute("aria-label", this.constructor.title + (several ? `, ${title}` : ""));
-    this.fill({ data, settings, entities, states: hass.states, now, zone });
+    this.fill({ entry, data, settings, entities, states: hass.states, now, zone });
   }
 
   /** Put plain text in the element with this data-t. Without text the element is hidden. */
@@ -681,7 +681,8 @@ class AfaRateCard extends TnbCard {
       <div class="act"><input id="rate" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done"
         placeholder="0.0379" aria-describedby="told hint"/><button type="submit" class="pill">Use this rate</button></div>
       <p class="sub" id="hint">It applies to the whole of this cycle, and stays until you remove it.</p></form>
-    <button type="button" class="pill" data-t="back" hidden>Use TNB's rate</button>
+    <button type="button" class="pill" data-t="back" hidden>Remove my own rate</button>
+    <p class="sub" data-t="then" hidden></p>
     <p id="told" class="told" role="status" tabindex="-1" data-t="told"></p>
     <p class="sub" data-t="missing" hidden></p>`;
   static css = `
@@ -707,6 +708,7 @@ class AfaRateCard extends TnbCard {
 
   #typed = "";
   #told = { words: "", wrong: "" }; // `wrong`: "typed" or "refused".
+  #entry = null; // The home that all of this belongs to.
   #entities = {};
   #afa = null;
   // The last action: `arrived` tells whether the data shows it. "sending", then "sent", "late" or "done".
@@ -730,8 +732,14 @@ class AfaRateCard extends TnbCard {
     root.querySelector('[data-t="back"]').addEventListener("click", () => this.#back());
   }
 
-  fill({ data, entities }) {
+  fill({ entry, data, entities }) {
     const { value, line, own } = core.afaText(data);
+    if (this.#entry !== null && entry !== this.#entry) {
+      this.#job = null;
+      this.#told = { words: "", wrong: "" };
+      this.#typed = this.shadowRoot.querySelector("input").value = "";
+    }
+    this.#entry = entry;
     this.#entities = entities;
     this.#afa = data.afa;
     this.write("rate", value);
@@ -740,8 +748,9 @@ class AfaRateCard extends TnbCard {
     this.shadowRoot.querySelector("form").hidden = !entities.afa_rate;
     this.write("missing", [
       !entities.afa_rate && missing("AFA Rate", "To set your own rate here, the card needs"),
-      own && !entities.use_tnb_afa_rate && missing("Use TNB's AFA Rate", "To go back to TNB's rate here, the card needs"),
+      own && !entities.use_tnb_afa_rate && missing("Use TNB's AFA Rate", "To remove your own rate here, the card needs"),
     ].filter(Boolean).join(" "));
+    this.write("then", own ? "Without your own rate, the one of your webhook or link applies if you have one, otherwise TNB's." : "");
     this.#follow();
     const back = this.shadowRoot.querySelector('[data-t="back"]'), gone = !own || !entities.use_tnb_afa_rate;
     // The focus must not get lost with the button.
@@ -754,7 +763,7 @@ class AfaRateCard extends TnbCard {
     if (rate === null) return this.#tell(core.rateProblem(this.#typed), "typed");
     return this.#run("number", "set_value", { value: rate }, this.#entities.afa_rate, "AFA Rate", {
       arrived: (afa) => afa.source === "manual" && Math.abs(afa.rate - rate) < 0.00005,
-      saving: `Saving ${rate.toFixed(4)} RM per kWh…`, done: "Saved.",
+      saving: `Saving ${rate.toFixed(4)} RM per kWh…`, done: `Saved ${rate.toFixed(4)}.`,
     });
   }
 
@@ -783,11 +792,13 @@ class AfaRateCard extends TnbCard {
       // Without Home Assistant's own message at the bottom of the page: the card says it.
       await this.hass.callService(domain, service, data, { entity_id: entity }, false);
     } catch (error) {
+      if (this.#job !== job) return; // The card shows another home by now.
       this.#job = null;
       const reason = error?.message ?? error?.error?.message ?? "no reason given";
       this.#tell(`Home Assistant did not confirm this: ${reason}`, "refused");
       return;
     }
+    if (this.#job !== job) return;
     job.at = "sent";
     this.#follow();
     if (job.at !== "sent") return;
@@ -873,7 +884,7 @@ class HistoryCard extends TnbCard {
     <section class="daily" hidden><p class="head">Last ${DAYS} days</p><p class="sub" data-t="why" hidden></p>
       <div class="chart" hidden>
         <p class="day" data-t="day"></p>
-        <p class="keys"><span><i class="in"></i>From TNB <b data-t="in"></b></span> <span class="exports"><i class="out"></i>To TNB <b data-t="out"></b></span></p>
+        <p class="keys"><span><i class="in"></i>From TNB <b data-t="in"></b></span> <span data-t="sent"><i class="out"></i>To TNB <b data-t="out"></b></span></p>
         <p class="tick sub" data-t="top"></p>
         <div class="plot" role="slider" tabindex="0" aria-label="Energy of each day" aria-valuemin="1" aria-valuemax="${DAYS}">
           <svg aria-hidden="true" height="${PLOT}"><rect class="picked" y="0" height="${PLOT}" width="${SLOT}%"/><g class="days"></g>
@@ -939,6 +950,7 @@ class HistoryCard extends TnbCard {
     plot.addEventListener("pointermove", point);
     plot.addEventListener("pointerdown", point);
     plot.addEventListener("keydown", (event) => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return; // The browser's, e.g. to go back.
       const at = this.#index();
       const to = {
         ArrowLeft: at - 1, ArrowDown: at - 1, ArrowRight: at + 1, ArrowUp: at + 1, PageDown: at - 7, PageUp: at + 7, Home: 0, End: DAYS - 1,
@@ -1025,10 +1037,11 @@ class HistoryCard extends TnbCard {
     this.#bars = some ? core.dailyBars(answer, DAYS, core.dayOf(now, zone)) : [];
     if (!some) return;
 
-    const out = data.export && !lost, most = (side) => core.niceTop(Math.max(0, ...this.#bars.map((bar) => bar[side])));
+    const out = data.export && !lost, most = (side) => core.niceTop(Math.max(0, ...this.#bars.map((bar) => bar[side] || 0)));
     const top = most("import"), bottom = out ? most("export") : 0, scale = PLOT / (top + bottom), zero = top * scale;
-    // Even a little is drawn, so that only a day without data is empty.
-    const size = (kwh) => (kwh === null ? 0 : Math.max(2, kwh * scale));
+    // Even a little is drawn. What dayWords() does not give as an amount is not.
+    const size = (kwh) => (kwh > 0 ? Math.max(2, kwh * scale) : 0);
+    const sent = (bar) => (bar.export === 0 && bar.import > 0 ? 2 : size(bar.export));
     this.list(root.querySelector(".days"), '<g><rect class="in" rx="1.5"/><rect class="out" rx="1.5"/></g>', this.#bars, (node, bar) => {
       const [up, down] = node.children, high = size(bar.import), open = bar.day >= answer.day;
       const place = { x: `${round2((this.#bars.indexOf(bar) + 0.15) * SLOT)}%`, width: `${round2(0.7 * SLOT)}%` };
@@ -1037,7 +1050,7 @@ class HistoryCard extends TnbCard {
         rect.classList.toggle("open", open);
       };
       set(up, { y: round2(zero - high), height: round2(high) });
-      set(down, { y: round2(zero), height: out ? round2(size(bar.export)) : 0 });
+      set(down, { y: round2(zero), height: out ? round2(sent(bar)) : 0 });
     });
     const line = root.querySelector(".zero");
     for (const key of ["y1", "y2"]) line.setAttribute(key, round2(Math.min(PLOT - 0.5, zero)));
@@ -1054,10 +1067,10 @@ class HistoryCard extends TnbCard {
 
   /** What dayText() needs to know about a day besides its numbers. */
   #about(index) {
-    const { data, entities, now, zone } = this.#ctx, bars = this.#bars, { day } = bars[index];
+    const { data, entities, now, zone } = this.#ctx;
     return {
-      today: core.dayOf(now, zone), open: day >= this.#answer.day, exports: data.export && Boolean(entities.export_energy),
-      after: bars[index].import !== null && index > 0 && bars[index - 1].import === null && bars.slice(0, index).some((bar) => bar.import !== null),
+      today: core.dayOf(now, zone), open: this.#bars[index].day >= this.#answer.day, exports: data.export && Boolean(entities.export_energy),
+      after: core.afterGap(this.#bars, index),
     };
   }
 
@@ -1068,9 +1081,11 @@ class HistoryCard extends TnbCard {
   /** The picked day in numbers over the bars, and for screen readers. */
   #read() {
     const root = this.shadowRoot, index = this.#index(), bar = this.#bars[index], about = this.#about(index);
+    const words = core.dayWords(bar, about);
     this.write("day", core.dayName(bar.day, about.today, about.open));
-    this.write("in", core.energyText(bar.import));
-    this.write("out", core.energyText(bar.export));
+    this.write("in", words.import);
+    this.write("out", words.export);
+    root.querySelector('[data-t="sent"]').hidden = words.export === "";
     this.write("gap", about.after ? core.AFTER_GAP : "");
     root.querySelector(".picked").setAttribute("x", `${round2(index * SLOT)}%`);
     const plot = root.querySelector(".plot");

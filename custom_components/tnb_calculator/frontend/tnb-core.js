@@ -260,17 +260,21 @@ const DAY = 86400000;
 /** The date of a moment in Home Assistant's time zone. */
 export const dayOf = (date, timeZone) => local(date, timeZone).date;
 
-/** The daily rows of one entity's statistics as { "2026-12-15": kWh }. Days without a number are left out. */
+/**
+ * The daily rows of one entity's statistics as { "2026-12-15": kWh }. Days without a number are left out.
+ * NaN is a change below 0: the meter was corrected or replaced, and nobody knows the usage.
+ */
 export function dailyKwh(rows, timeZone) {
   const days = {};
   for (const { start, change } of rows ?? []) {
-    // Less than nothing is not usage: the meter was corrected or replaced. A tiny bit below is rounding.
-    if (known(change) && change > -0.001) days[dayOf(new Date(start), timeZone)] = Math.max(0, change);
+    if (!known(change)) continue;
+    // Less than a meter counts is only rounding.
+    days[dayOf(new Date(start), timeZone)] = Math.abs(change) < 0.001 ? 0 : change < 0 ? NaN : change;
   }
   return days;
 }
 
-/** The last `days` days up to `today`. `statistics` holds dailyKwh() of import and export; null is unknown. */
+/** The last `days` days up to `today`. `statistics` holds dailyKwh() of import and export; null is no data. */
 export function dailyBars(statistics, days, today) {
   const last = Date.parse(today); // Midnight UTC, where every day has 24 hours.
   return Array.from({ length: days }, (_, i) => {
@@ -288,15 +292,36 @@ export function energyText(kwh) {
 /** The name of a day. `open`: its numbers were asked for before it was over. */
 export const dayName = (day, today, open) => (day === today ? "Today" : dateText(day)) + (open ? ", so far" : "");
 
-export const AFTER_GAP = "This may include the days before it that have no data.";
+export const AFTER_GAP = "This may include energy of the days before it.";
 
-/** A day in words. `after`: the days just before it have no data. */
-export function dayText(bar, { today, open, exports, after }) {
-  // Nothing is known, so there is nothing "so far" either.
-  if (bar.import === null && (bar.export === null || !exports)) return `${dayName(bar.day, today, false)}: no data`;
-  const side = (kwh, way) => (kwh === null ? `${way} not known` : `${energyText(kwh)} ${way}`);
-  const parts = [side(bar.import, "from TNB"), ...(exports ? [side(bar.export, "to TNB")] : [])];
-  return `${dayName(bar.day, today, open)}: ${parts.join(", ")}${after ? `. ${AFTER_GAP}` : ""}`;
+/**
+ * Whether a day may hold the usage of the days before it: they have none, and the meter was there already.
+ * While a meter is offline the statistics have no rows, or say 0, and all of it comes on the day it is back.
+ */
+export function afterGap(bars, index) {
+  return bars[index].import > 0 && index > 0 && !(bars[index - 1].import > 0) && bars.slice(0, index).some((bar) => bar.import !== null);
+}
+
+/**
+ * Both ways of a day in words; "" says nothing about export. A 0 from TNB is not called no usage:
+ * the statistics also say 0 while the meter is offline. To TNB it is normal, but not on a day that may be such a one.
+ */
+export function dayWords(bar, { open, exports }) {
+  const { import: used, export: sent } = bar, out = exports && (sent > 0 || used > 0);
+  const none = open ? (out ? "no usage recorded yet" : "nothing recorded yet") : "no usage recorded";
+  return { import: used === null ? "no data" : used === 0 ? none : energyText(used), export: out ? energyText(sent) : "" };
+}
+
+/** A day in words. `after` is afterGap(). */
+export function dayText(bar, about) {
+  const { today, open, after } = about, words = dayWords(bar, about), out = words.export;
+  // Without any number there is nothing "so far" either.
+  const name = dayName(bar.day, today, open && (known(bar.import) || out !== ""));
+  let used = words.import;
+  if (bar.import > 0) used += " from TNB";
+  else if (out && bar.import !== 0) used = `from TNB ${used}`;
+  const sent = out && (known(bar.export) ? `, ${out} to TNB` : `, to TNB ${out}`);
+  return `${name}: ${used}${sent}${after ? `. ${AFTER_GAP}` : ""}`;
 }
 
 /** The period of a past bill, with the year when it is not this one. */
