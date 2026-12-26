@@ -23,16 +23,17 @@ A Home Assistant integration to calculate your TNB (Tenaga Nasional Berhad) elec
 - **Dashboard Included**: Animated cards for your home, bill, rates, history and solar, with nothing else to install
 - **Follows TNB's Calculator**: Bills are worked out the way TNB's own online calculator does it, for both ToU and non-ToU
 
-## What's New in v5.0.0
+## What's New in v5.0.1
 
 ### An animated dashboard, your own AFA rate, and tidy devices
 
-Bills are calculated as in v4.5.1. Your entity IDs, their history and your totals stay. v5.0.0 comes out as a pre-release first.
+Bills are calculated as in v4.5.1. Your entity IDs, their history and your totals stay. v5 comes out as a pre-release first.
 
 - **New dashboard** — An animated house shows your power flow, your meter and how close you are to the AFA limit. More cards show the bill, today's rates, the AFA rate, your history and solar. The cards come with the integration.
 - **Your own AFA rate** — Type it in the new **AFA Rate** field. It stays until you press **Use TNB's AFA Rate**, also in a new month.
 - **Your AFA link works** — Save the address of your own rate server in **AFA API URL**.
 - **Devices** — Entities are sorted into TNB Calculator, Bill, Energy, Today, Solar, and Rates & AFA.
+- **New icon** (v5.0.1) — Shown by Home Assistant 2026.3 and newer.
 
 **Before you update:** Make a backup. Coming from v4.5.0 or older, read the v4.5.1 notes below too, because your costs will change. Automations that target the whole TNB Calculator device now reach only the entities still on that device; choose the new device or the entity. A link saved earlier in **AFA API URL** now works, so its rate can replace TNB's; clear the field to use TNB's. If you go back to v4.5.x with **Auto Fetch Tariffs** on, your own rate and your link are lost at its next fetch.
 

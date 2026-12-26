@@ -2,6 +2,13 @@
 
 All notable changes to TNB Calculator will be documented in this file.
 
+## [5.0.1] - 2026-12-26
+
+### Changed
+- **New icon:** a meter ring in the off-peak and peak colours of the cards, with a bolt in the middle.
+  It comes with the integration, so Home Assistant 2026.3 or newer shows it. Older versions keep the
+  old icon. If you still see the old one after the update, reload the page in your browser.
+
 ## [5.0.0] - 2026-12-26
 
 **New: an animated dashboard, your own AFA rate, and entities sorted into devices.** Bills are
