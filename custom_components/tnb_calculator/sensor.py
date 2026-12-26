@@ -126,6 +126,8 @@ RATE_CHECK_TIMEOUT = 15  # seconds, for each of the two sources
 RATE_CHECK_MAX_BYTES = 100 * 1024  # TNB's file has 15 KB
 
 METERS = ("import", "export")
+# A restart or a short drop is not worth a warning on the cards.
+SHORT_SILENCE = timedelta(minutes=15)
 USAGE_KEYS = ("total_kwh", "peak_kwh", "offpeak_kwh", "export_kwh")  # in a history entry
 # (peak, off-peak) kWh by meter and local day
 Shares = Dict[str, Dict[date, Tuple[float, float]]]
@@ -133,8 +135,8 @@ Shares = Dict[str, Dict[date, Tuple[float, float]]]
 # in between are skipped instead of closed one by one.
 MAX_CATCH_UP = timedelta(days=366)
 HISTORY_MONTHS = 12
-# The parts of the tariff overrides that the user's own AFA rate hides in the file.
-# The link's rate also hides "api_url" and "afa_url".
+# The parts of the tariff overrides that the user's own AFA rate or the link's hides
+# in the file. The link's rate also hides "afa_url".
 COVERED_KEYS = ("afa_rate", "source", "last_updated")
 
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
@@ -221,6 +223,11 @@ def _moved_storage(old: Any, own: Any, import_entity: str, at: str) -> Dict[str,
         # Without a baseline: the next reading becomes it and counts nothing.
         "meters": {
             **_object(ext, "meters"), "import": MeterState(import_entity).to_dict()
+        },
+        "silent": {
+            key: since
+            for key, since in _object(ext, "silent").items()
+            if key != "import"
         },
         "moved_at": at,
     }
@@ -397,6 +404,15 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._cycle: Cycle = new_cycle(dt_util.now().date(), self._billing_start_day)
         # A meter is missing until its first reading.
         self._meters: Dict[str, MeterState] = {}
+        # The meters that gave no reading at the last check, with the time of the
+        # last one (None if there was none). Not used for bills, only to say so.
+        self._silent: Dict[str, Optional[str]] = {}
+        # When each meter last gave a reading, since the start
+        self._read_at: Dict[str, datetime] = {}
+        # The meters without a reading since the start, that had one before it
+        self._starting: set[str] = set()
+        # Whether the file says which meters were silent; 4.5.x does not
+        self._silence_stored = False
         # The cycle that closed last, which late energy can still change:
         # Cycle.to_dict() with "key" (its history entry), "nem_added" (its share
         # of the NEM balance), "nem_locked" (the user has set the balance since),
@@ -625,7 +641,14 @@ class TNBDataCoordinator(DataUpdateCoordinator):
     def _forget_meter(self, prefix: str) -> None:
         """Drop a meter's baseline and pending jump, so its next reading counts nothing."""
         _log_dropped_jump(prefix, self._meters.pop(prefix, None))
+        self._forget_silence(prefix)
         getattr(self, "_monthly_data", {}).pop(f"{prefix}_last", None)
+
+    def _forget_silence(self, prefix: str) -> None:
+        """Forget when a meter was read, because it reads now or is another one."""
+        self._silent.pop(prefix, None)
+        self._read_at.pop(prefix, None)
+        self._starting.discard(prefix)
 
     def _load_ext(self, ext: Any) -> None:
         """Load the data that 4.5.0 does not know.
@@ -663,6 +686,13 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         def names(data: Any) -> Dict[str, str]:
             return {day: text(name) for day, name in mapping(data).items()}
 
+        def silent(data: Any) -> Dict[str, Optional[str]]:
+            meters = {key: mapping(data)[key] for key in METERS if key in mapping(data)}
+            for since in meters.values():
+                if since is not None and datetime.fromisoformat(since).tzinfo is None:
+                    raise ValueError("a time without a zone")
+            return meters
+
         def afa_rate(data: Any) -> float:
             if not _is_number(data) or not -1 <= data <= 1:
                 raise ValueError("not a rate")
@@ -678,9 +708,9 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 TARIFF_SOURCE_DEFAULT, TARIFF_SOURCE_API, TARIFF_SOURCE_WEBHOOK
             ):
                 raise ValueError("unknown source")
-            for key in ("api_url", "afa_url"):
-                if key in data:
-                    covered[key] = None if data[key] is None else text(data[key])
+            if "afa_url" in data:
+                url = data["afa_url"]
+                covered["afa_url"] = None if url is None else text(url)
             return covered
 
         def closed_cycle(data: Any) -> Dict[str, Any]:
@@ -723,6 +753,10 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             meter = read(f"{prefix} meter", meters.get(prefix), MeterState.from_dict, None)
             if meter is not None:
                 self._meters[prefix] = meter
+
+        stored_silence = read("silent meters", ext.get("silent"), silent, None)
+        self._silence_stored = stored_silence is not None
+        self._silent = stored_silence or {}
 
         self._closed = read("closed cycle", ext.get("closed"), closed_cycle, None)
         # Merged, or old stored rates would hide newer built-in ones.
@@ -785,10 +819,14 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 "rate below the own one or the link's",
                 ext.get("covered_afa"),
                 covered_afa,
-                self._no_afa_rate(),
+                {**self._no_afa_rate(), "last_updated": None},
             )
             self._afa_url = covered.pop("afa_url", self._afa_url)
             self._tariff_overrides = {**stored, **covered}
+        if "api_url" in ext:  # the file can have the link's instead
+            self._tariff_overrides["api_url"] = read(
+                "URL named last", ext["api_url"], text, None
+            )
 
         # Last, because the rate that an own one covers can be the link's.
         if "afa_link" in ext:
@@ -836,8 +874,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         if self._uses_afa_link():
             # 4.5.x finds the link's rate here, as one that it fetched itself.
             covered = {
-                **{key: overrides.get(key) for key in (*COVERED_KEYS, "api_url")},
-                "afa_url": afa_url,
+                **{key: overrides.get(key) for key in COVERED_KEYS}, "afa_url": afa_url,
             }
             afa_url = self._afa_link.url
             overrides = {
@@ -845,7 +882,6 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 "afa_rate": self._afa_link.rate,
                 "source": TARIFF_SOURCE_API,
                 "last_updated": self._afa_link.fetched_at,
-                "api_url": afa_url,
             }
         elif self._user_afa:
             # 4.5.x finds the user's own rate here. What it covers goes to "ext".
@@ -856,6 +892,12 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 "source": TARIFF_SOURCE_MANUAL,
                 "last_updated": self._user_afa.at,
             }
+        # The text field of 4.5.x, where the next upgrade finds the link. A rate from
+        # a called URL needs that URL there: 4.5.x fetches from it again.
+        if self._afa_link and not (
+            self._has_called_rate() and overrides.get("source") == TARIFF_SOURCE_API
+        ):
+            overrides = {**overrides, "api_url": self._afa_link.url}
         return copy.deepcopy({
             "monthly_data": self._monthly_data,
             "holiday_cache": getattr(self, "_holiday_cache", {}),
@@ -870,6 +912,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 "meters": {
                     prefix: meter.to_dict() for prefix, meter in self._meters.items()
                 },
+                "silent": self._silent,
                 "closed": self._closed,
                 # Not stored until TNB's rates were fetched, or a stored copy
                 # would hide the newer built-in rates of a later release.
@@ -887,6 +930,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 "moved_at": self._moved_at,
                 "export_replaced_at": self._export_replaced_at,
                 "afa_url": afa_url,
+                "api_url": self._tariff_overrides.get("api_url"),
                 "holiday_names": self._holiday_names,
             },
         })
@@ -1270,8 +1314,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         """Return what the dashboard cards cannot learn from entity states.
 
         Everything is as of the last update, so that it agrees with the sensors.
-        It changes nothing. Any signed-in user can read it: no API key, and
-        nothing about the AFA link. Call it only when there is data.
+        It changes nothing. Any signed-in user can read it: no API key, and not
+        the AFA link's URL or problem. Call it only when there is data.
         """
         updated = self._last_successful_update
         cycle, month = self._cycle, self._monthly_data
@@ -1280,6 +1324,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         usage = self._round_usage(month["import_total"])
         exported = month["export_total"]
         has_export = bool(self._export_entity)
+        meters = self._meter_entities()
 
         if self._tou_enabled:
             billed = self._round_usage(month["import_peak"] + month["import_offpeak"])
@@ -1309,6 +1354,10 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         nem_balance = bill.nem_excess_kwh + self._nem_credit_balance_kwh
         return {
             "updated": updated.isoformat(),
+            "meters": {
+                prefix: self._meter_health(prefix) if prefix in meters else None
+                for prefix in METERS
+            },
             "tou": self._tou_enabled,
             "export": has_export,
             "solar": has_export or bool(self.config.get(CONF_SOLAR_POWER)),
@@ -1323,6 +1372,11 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             "over": over,
             "near": not over and usage >= limit.value - NEAR_LIMIT_KWH,
             "extra": self._round_currency(bill.afa + bill.retail + bill.service_tax),
+            # Whether they are all paid in money. The solar credit can cover AFA and
+            # the retail charge, but never the taxes.
+            "extra_paid": not bill.nem_applied or bill.afa + bill.retail <= (
+                bill.total - bill.service_tax - bill.kwtbb + 0.01 + 1e-9
+            ),
             "bill": {
                 "energy": self._round_currency(bill.peak + bill.offpeak),
                 "capacity_network": self._round_currency(bill.capacity + bill.network),
@@ -1794,20 +1848,18 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             await self.async_refresh()
         return True
 
-    async def _download_afa(self, url: str) -> Tuple[float, Optional[str]]:
-        """Return the AFA rate at a URL and its effective date, if the reply has one.
+    async def _fetch_json(self, url: str) -> Any:
+        """Return the JSON reply of a URL, or raise ValueError with the reason.
 
-        Without a usable rate, raise ValueError with the reason, for the user. The
-        reason and the error log never hold the URL: it can contain a password.
+        The reason is for the user and the log, and never holds the URL: it can
+        contain a password.
         """
-        data, problem = None, None
         try:
             session = async_get_clientsession(self.hass)
             async with session.get(url, timeout=TARIFF_API_TIMEOUT) as response:
                 if response.status == 200:
-                    data = await response.json()
-                else:
-                    problem = f"HTTP status {response.status}"
+                    return await response.json()
+                problem = f"HTTP status {response.status}"
         except asyncio.TimeoutError:
             problem = f"no answer within {TARIFF_API_TIMEOUT} seconds"
         except aiohttp.ClientConnectionError as ex:  # names the host at most
@@ -1816,14 +1868,24 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             problem = "the reply is not JSON"
         except Exception as ex:  # the text of others can hold the URL
             problem = type(ex).__name__
-        afa_rate = data.get("afa_rate") if isinstance(data, dict) else None
-        if problem is None and afa_rate is None:
-            problem = "the reply has no afa_rate"
-        elif problem is None and (not _is_number(afa_rate) or not -1 <= afa_rate <= 1):
-            problem = f"{afa_rate!r:.50} is not a rate from -1 to 1"
-        if problem:
-            _LOGGER.error("Failed to fetch AFA rate from API: %s", problem)
-            raise ValueError(problem)
+        raise ValueError(problem)
+
+    async def _download_afa(self, url: str) -> Tuple[float, Optional[str]]:
+        """Return the AFA rate at a URL and its effective date, if the reply has one.
+
+        Without a usable rate, log why and raise ValueError with the reason, which
+        never holds the URL.
+        """
+        try:
+            data = await self._fetch_json(url)
+            afa_rate = data.get("afa_rate") if isinstance(data, dict) else None
+            if afa_rate is None:
+                raise ValueError("the reply has no afa_rate")
+            if not _is_number(afa_rate) or not -1 <= afa_rate <= 1:
+                raise ValueError(f"{afa_rate!r:.50} is not a rate from -1 to 1")
+        except ValueError as ex:
+            _LOGGER.error("Failed to fetch AFA rate from API: %s", ex)
+            raise
         _LOGGER.info("AFA rate fetched from API - AFA: %.4f MYR/kWh (url: %s)", afa_rate, url)
         return afa_rate, data.get("effective_date")
 
@@ -1948,89 +2010,81 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             _LOGGER.warning("No tariff API URL configured")
             return False
         
+        # No line of the log holds the URL: it can contain a password.
         try:
-            session = async_get_clientsession(self.hass)
-            async with session.get(url, timeout=TARIFF_API_TIMEOUT) as response:
-                if response.status != 200:
-                    _LOGGER.error("Complete API returned status %d", response.status)
-                    return False
+            data = await self._fetch_json(url)
+            if not isinstance(data, dict):
+                raise ValueError("the reply is not an object")
+
+            # Extract and validate current_rate for AFA
+            current_rate = data.get("current_rate", {})
+            afa_rate = current_rate.get("afa_rate")
+            if afa_rate is None:
+                _LOGGER.error("Complete API response missing 'current_rate.afa_rate'")
+                return False
+            
+            if not _is_number(afa_rate) or not (-1 <= afa_rate <= 1):
+                _LOGGER.error("Invalid AFA rate from API: %s (must be -1 to 1)", afa_rate)
+                return False
+            
+            # Extract tariffs (optional: without them only the AFA rate changes)
+            tariffs = data.get("tariffs")
+            if tariffs is not None:
+                _check_tariffs(tariffs)
+            
+            # Applied at the end, so a reply that fails here changes nothing
+            overrides = {
+                **self._tariff_overrides,
+                "afa_rate": afa_rate,
+                "source": TARIFF_SOURCE_API,
+                "last_updated": dt_util.now().isoformat(),
+                "api_url": url,
+            }
+            if current_rate.get("effective_date"):
+                overrides["effective_date"] = current_rate["effective_date"]
+            
+            # Store full tariff data for future use
+            if tariffs:
+                overrides["tariffs"] = tariffs
                 
-                data = await response.json()
+                # Log what was fetched
+                non_tou = tariffs.get("non_tou", {})
+                tou = tariffs.get("tou", {})
+                shared = tariffs.get("shared", {})
+                ict_count = len(tariffs.get("ict_tiers", []))
                 
-                # Extract and validate current_rate for AFA
-                current_rate = data.get("current_rate", {})
-                afa_rate = current_rate.get("afa_rate")
-                if afa_rate is None:
-                    _LOGGER.error("Complete API response missing 'current_rate.afa_rate'")
-                    return False
-                
-                if not _is_number(afa_rate) or not (-1 <= afa_rate <= 1):
-                    _LOGGER.error("Invalid AFA rate from API: %s (must be -1 to 1)", afa_rate)
-                    return False
-                
-                # Extract tariffs (optional: without them only the AFA rate changes)
-                tariffs = data.get("tariffs")
-                if tariffs is not None:
-                    _check_tariffs(tariffs)
-                
-                # Applied at the end, so a reply that fails here changes nothing
-                overrides = {
-                    **self._tariff_overrides,
-                    "afa_rate": afa_rate,
-                    "source": TARIFF_SOURCE_API,
-                    "last_updated": dt_util.now().isoformat(),
-                    "api_url": url,
-                }
-                if current_rate.get("effective_date"):
-                    overrides["effective_date"] = current_rate["effective_date"]
-                
-                # Store full tariff data for future use
-                if tariffs:
-                    overrides["tariffs"] = tariffs
-                    
-                    # Log what was fetched
-                    non_tou = tariffs.get("non_tou", {})
-                    tou = tariffs.get("tou", {})
-                    shared = tariffs.get("shared", {})
-                    ict_count = len(tariffs.get("ict_tiers", []))
-                    
-                    _LOGGER.info(
-                        "All rates fetched from API - AFA: %.4f, "
-                        "Non-ToU: tier1=%.4f/tier2=%.4f, "
-                        "ToU: peak=%.4f-%.4f/offpeak=%.4f-%.4f, "
-                        "Shared: cap=%.4f/net=%.4f/ret=%.2f, "
-                        "ICT: %d tiers (url: %s)",
-                        afa_rate,
-                        non_tou.get("tier1", {}).get("generation", 0),
-                        non_tou.get("tier2", {}).get("generation", 0),
-                        tou.get("tier1", {}).get("generation_peak", 0),
-                        tou.get("tier2", {}).get("generation_peak", 0),
-                        tou.get("tier1", {}).get("generation_offpeak", 0),
-                        tou.get("tier2", {}).get("generation_offpeak", 0),
-                        shared.get("capacity", 0),
-                        shared.get("network", 0),
-                        shared.get("retailing", 0),
-                        ict_count,
-                        url
-                    )
-                else:
-                    _LOGGER.info(
-                        "AFA rate fetched from complete API - AFA: %.4f MYR/kWh (url: %s)",
-                        afa_rate,
-                        url
-                    )
-                
-                self.bring_up_to_date()
-                self._tariff_overrides = overrides
-                self._afa_url = url
-                await self._save_monthly_data()
-                if refresh:
-                    await self.async_refresh()
-                return True
-                
-        except asyncio.TimeoutError:
-            _LOGGER.error("Complete API request timed out after %ds", TARIFF_API_TIMEOUT)
-            return False
+                _LOGGER.info(
+                    "All rates fetched from API - AFA: %.4f, "
+                    "Non-ToU: tier1=%.4f/tier2=%.4f, "
+                    "ToU: peak=%.4f-%.4f/offpeak=%.4f-%.4f, "
+                    "Shared: cap=%.4f/net=%.4f/ret=%.2f, "
+                    "ICT: %d tiers",
+                    afa_rate,
+                    non_tou.get("tier1", {}).get("generation", 0),
+                    non_tou.get("tier2", {}).get("generation", 0),
+                    tou.get("tier1", {}).get("generation_peak", 0),
+                    tou.get("tier2", {}).get("generation_peak", 0),
+                    tou.get("tier1", {}).get("generation_offpeak", 0),
+                    tou.get("tier2", {}).get("generation_offpeak", 0),
+                    shared.get("capacity", 0),
+                    shared.get("network", 0),
+                    shared.get("retailing", 0),
+                    ict_count,
+                )
+            else:
+                _LOGGER.info(
+                    "AFA rate fetched from complete API - AFA: %.4f MYR/kWh",
+                    afa_rate,
+                )
+            
+            self.bring_up_to_date()
+            self._tariff_overrides = overrides
+            self._afa_url = url
+            await self._save_monthly_data()
+            if refresh:
+                await self.async_refresh()
+            return True
+
         except Exception as ex:
             _LOGGER.error("Failed to fetch all rates from API: %s", ex)
             return False
@@ -2039,10 +2093,11 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         """Toggle auto-fetch tariffs feature.
         
         When enabled: Fetches all rates from AUTO_FETCH_API_URL and uses API data.
-        When disabled: Resets ALL tariff overrides to hardcoded defaults.
+        When disabled: Removes the fetched rates and a webhook's or called URL's AFA
+        rate. The user's own AFA rate and link stay; without them, TNB's applies.
         
         Args:
-            enabled: True to enable auto-fetch (use API rates), False to disable (use hardcoded)
+            enabled: True to use the API's rates, False for the built-in ones
             refresh: False when called from an update, which cannot start another one
             
         Returns:
@@ -2073,7 +2128,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 return False
         else:
             # Disable auto-fetch and reset ALL tariff overrides
-            _LOGGER.info("Auto-fetch disabled - resetting all tariff rates to hardcoded defaults")
+            _LOGGER.info("Auto-fetch disabled - removing the fetched rates")
             
             self.bring_up_to_date()
             self._auto_fetch_enabled = False
@@ -2091,8 +2146,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             self._afa_url = None
             
             _LOGGER.info(
-                "All tariff rates reset to hardcoded defaults (AFA: %.4f MYR/kWh)",
-                self.rule_for(dt_util.now().date()).afa_rate
+                "Tariffs are the built-in ones again. The AFA rate now is %.4f MYR/kWh (source: %s)",
+                self.rule_for(dt_util.now().date()).afa_rate, self.afa_source(),
             )
             
             await self._save_monthly_data()
@@ -2219,6 +2274,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         names = (
             "_meters", "_monthly_data", "_daily_data", "_historical_months",
             "_cycle", "_closed", "_nem_credit_balance_kwh", "_user_threshold",
+            "_silent", "_read_at", "_starting",
         )
         before = {
             name: copy.deepcopy(getattr(self, name)) for name in names if hasattr(self, name)
@@ -2259,12 +2315,16 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 _LOGGER.info("The %s meter is now %s: starting from its next reading", prefix, entity_id)
                 meter = self._meters[prefix] = MeterState(entity_id)
                 getattr(self, "_monthly_data", {}).pop(f"{prefix}_last", None)
+                self._forget_silence(prefix)
 
             source = self.hass.states.get(entity_id)
             unit = source.attributes.get(ATTR_UNIT_OF_MEASUREMENT) if source else None
             reading = to_kwh(source.state, unit) if source else None
             if reading is None:
+                self._note_silence(prefix, before)
                 continue
+            self._forget_silence(prefix)
+            self._read_at[prefix] = now
             if meter is None:
                 # The 4.5.0 fields can only be judged once the meter reports its unit.
                 # One without a unit is taken as kWh, as 4.5.0 did.
@@ -2286,6 +2346,37 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         if self._meters != before:
             # 4.5.0 splits the next energy of the day from here.
             self._daily_data["last_update_ts"] = now.isoformat()
+
+    def _note_silence(self, prefix: str, meters: Dict[str, MeterState]) -> None:
+        """Remember since when a meter gives no reading. `meters` are those before this check."""
+        if prefix in self._silent:
+            return
+        last = self._read_at.get(prefix)
+        if last is None:  # none since the start
+            month = getattr(self, "_monthly_data", {})
+            entity_id = self._meter_entities()[prefix]
+            meter = meters.get(prefix) or migrate(month, prefix, entity_id, "kWh")
+            if meter.last is not None:
+                self._starting.add(prefix)
+                last = meter.moved_at
+                if self._silence_stored and prefix in meters:
+                    # Each move of a meter was saved, and this one was not silent then.
+                    last = max((m.moved_at for m in meters.values() if m.moved_at), default=None)
+        self._silent[prefix] = dt_util.as_local(last).isoformat() if last else None
+
+    def _meter_health(self, prefix: str) -> Dict[str, Any]:
+        """Return whether a meter gives readings, as of the last update, and its last one."""
+        if prefix not in self._silent:
+            read_at = self._read_at.get(prefix)
+            return {"ok": True, "since": read_at.isoformat() if read_at else None}
+        since = self._silent[prefix]
+        known = [datetime.fromisoformat(since)] if since else []
+        if prefix in self._starting:
+            known.append(self._integration_start_time)
+        return {
+            "ok": any(self._last_successful_update - at < SHORT_SILENCE for at in known),
+            "since": since,
+        }
 
     def _log_reading(self, prefix: str, old: MeterState, new: MeterState) -> None:
         """Log a jump or a reset when it is first seen."""

@@ -236,6 +236,7 @@ Monthly Export: {coordinator.data.get('export_energy', 0):.2f} kWh
                     "notification_id": "tnb_bill_comparison",
                 },
             )
+            await coordinator.async_refresh()
         
         # Register the service
         hass.services.async_register(

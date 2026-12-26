@@ -2,6 +2,7 @@
 // Text is plain: whoever puts it in HTML must escape it. Bills are not calculated here.
 
 const UNKNOWN = "—";
+const DIP = 50; // In W.
 const WATTS = { W: 1, kW: 1000 };
 const MONTHS = ["January", "February", "March", "April", "May", "June",
   "July", "August", "September", "October", "November", "December"];
@@ -23,6 +24,8 @@ const known = (v) => typeof v === "number" && Number.isFinite(v);
 const amount = (kwh) => Math.ceil(Math.round(kwh * 1e6) / 1e5) / 10;
 /** Energy used, up to one decimal. */
 export const kwhText = (kwh) => String(Math.round(kwh * 10) / 10);
+/** " 2025" when a date is not of this year, which is the one of `updated`. */
+const otherYear = (iso, updated) => (iso.slice(0, 4) === updated.slice(0, 4) ? "" : ` ${iso.slice(0, 4)}`);
 
 export function money(value) {
   if (!known(value)) return UNKNOWN;
@@ -39,6 +42,12 @@ export function powerText(value) {
 export function dateText(iso) {
   const [, month, day] = iso.slice(0, 10).split("-").map(Number);
   return `${day} ${MONTHS[month - 1]}`;
+}
+
+/** "3:05 PM", of a time in ISO form. It carries Home Assistant's offset, so its own hour is the one to show. */
+function clockText(iso) {
+  const [hour, minute] = iso.slice(11, 16).split(":");
+  return `${hour % 12 || 12}:${minute} ${hour < 12 ? "AM" : "PM"}`;
 }
 
 /** The dates of a cycle: "1 to 31 December", "20 December to 19 January". */
@@ -63,8 +72,8 @@ export function flow({ data, settings, states }) {
   if (solar !== null) solar = Math.max(0, solar); // Inverters can report a little below 0 at night.
   let home = null;
   if (grid !== null) {
-    // The two sensors do not report at the same moment, so the sum can dip below 0.
-    if (data.solar) home = solar === null ? null : Math.max(0, grid + solar);
+    // The two sensors do not report at the same moment, so the sum can dip below 0. Far below, one is wrong.
+    if (data.solar) home = solar === null || grid + solar < -DIP ? null : Math.max(0, grid + solar);
     else if (grid >= 0) home = grid;
   }
   const whole = Math.round(grid ?? 0);
@@ -102,29 +111,51 @@ export function decoration(name) {
   return DECORATIONS.find(([, pattern]) => pattern.test(name ?? ""))?.[0] ?? "";
 }
 
-/** Why the rate is what it is now. The data says whether it is the peak; the clock only says until when. */
+/** The two readings of the clock that matter, and whether the data is of this day. */
+function moment(data, now, timeZone) {
+  const { date, day, hour } = local(now, timeZone);
+  return { day, hour, between: hour >= 14 && hour < 22, today: data.updated.slice(0, 10) === date };
+}
+
+/**
+ * Whether it is the peak now, or null when nobody knows. The clock says it: the data can be some minutes old.
+ * From the data comes only whether its day has a peak. About another day it says nothing.
+ */
+export function isPeak(data, now, timeZone) {
+  const { between, today } = moment(data, now, timeZone);
+  if (!data.tou || !between) return false;
+  return today ? !data.free_day : null;
+}
+
+/** Why the rate is what it is now. */
 function why(data, now, timeZone) {
+  const { day, hour, today } = moment(data, now, timeZone), peak = isPeak(data, now, timeZone);
+  if (peak === null) return "rate not known yet";
+  if (!today) return "off-peak now";
   if (data.free_day === "holiday") return `${data.holiday || "public holiday"}, off-peak all day`;
   if (data.free_day === "weekend") return "weekend, off-peak all day";
-  if (data.peak_now) return "peak until 10 PM";
-  const { day, hour } = local(now, timeZone);
+  if (peak) return "peak until 10 PM";
   if (hour < 14) return "off-peak until 2 PM";
-  // In peak hours the data is older than the clock.
-  if (hour < 22) return "off-peak now";
   return day === "Fri" ? "off-peak all weekend" : "off-peak overnight";
+}
+
+/** The holiday of today, or null. Data of another day does not know it. */
+export const holidayNow = (data, now, timeZone) => (moment(data, now, timeZone).today ? data.holiday : null);
+
+/** The price of energy now, in RM per kWh, or null. */
+export function rateNow(data, now, timeZone) {
+  const { now: last, peak: high, offpeak: low } = data.rates, peak = isPeak(data, now, timeZone);
+  if (!data.tou || peak === data.peak_now) return last;
+  return (peak === null ? null : peak ? high : low) ?? null;
 }
 
 const capital = (text) => text[0].toUpperCase() + text.slice(1);
 
-/**
- * Today's peak and off-peak by the clock: what is now, how far the day has gone in %, and what 2 PM to 10 PM is.
- * From the data comes only whether its day has a peak. About another day it says nothing.
- */
+/** Today's peak and off-peak: what is now, how far the day has gone in %, and what 2 PM to 10 PM is. */
 export function ratesToday(data, now, timeZone) {
-  const { date, hour } = local(now, timeZone), between = hour >= 14 && hour < 22;
-  const today = data.updated.slice(0, 10) === date;
+  const { hour, today } = moment(data, now, timeZone);
   return {
-    line: today ? capital(why({ ...data, peak_now: between }, now, timeZone)) : between ? "Not updated today yet" : "Off-peak now",
+    line: isPeak(data, now, timeZone) === null ? "Not updated today yet" : capital(why(data, now, timeZone)),
     now: Math.round(hour / 24 * 1000) / 10,
     middle: !today ? "unknown" : data.free_day ? "off-peak" : "peak",
   };
@@ -133,13 +164,14 @@ export function ratesToday(data, now, timeZone) {
 /** The two lines over the house. */
 export function headline(data, flow, now, timeZone) {
   const { grid, dir } = flow;
-  const reason = data.tou ? why(data, now, timeZone) : "";
+  const reason = data.tou ? why(data, now, timeZone) : "", peak = isPeak(data, now, timeZone);
   if (grid === null) {
-    if (!data.tou) return { title: cycleText(data.cycle), line: `${kwhText(data.usage)} kWh used so far` };
-    return {
-      title: data.peak_now ? "Peak rate now" : "Off-peak now",
-      line: capital(reason),
-    };
+    if (!data.tou) {
+      const used = uncounted(data) ? "No usage counted yet" : `${usageText(data)} kWh ${silent(data, "import") ? "counted" : "used"} so far`;
+      return { title: cycleText(data.cycle), line: used };
+    }
+    const title = peak === null ? "Rate not known yet" : peak ? "Peak rate now" : "Off-peak now", { line } = ratesToday(data, now, timeZone);
+    return { title, line: line === title ? "" : line };
   }
   const power = powerText(grid);
   const then = reason && `, ${reason}`;
@@ -147,30 +179,86 @@ export function headline(data, flow, now, timeZone) {
   if (dir === "out") {
     return { title: data.export ? "Selling to TNB" : "Sending out", line: `${power} going out${then}` };
   }
-  const buying = data.peak_now ? "Buying at the peak rate" : "Buying off-peak";
-  return { title: data.tou ? buying : "Buying from TNB", line: `${power} coming in${then}` };
+  const buying = !data.tou || peak === null ? "Buying from TNB" : peak ? "Buying at the peak rate" : "Buying off-peak";
+  return { title: buying, line: `${power} coming in${then}` };
 }
+
+// ---- meters that give no reading ----
+
+const silent = (data, name) => data.meters?.[name]?.ok === false;
+
+/** Nothing is counted in this cycle because the meter is silent. Then 0 is not the usage: nobody knows it. */
+export const uncounted = (data) => silent(data, "import") && data.usage === 0;
+const unsent = (data) => silent(data, "export") && !data.nem?.exported;
+
+/** Which of the meters in `names` give no reading, since when, and what that means. "" when all do. */
+export function silentText(data, names) {
+  const groups = new Map();
+  for (const name of names.filter((n) => silent(data, n))) {
+    const { since } = data.meters[name], today = since?.slice(0, 10) === data.updated.slice(0, 10);
+    const from = !since ? "" : today ? clockText(since) : dateText(since) + otherYear(since, data.updated);
+    groups.set(from, [...(groups.get(from) ?? []), name]);
+  }
+  return [...groups].map(([from, group]) => {
+    const both = group.length > 1, what = both ? "Usage and energy sent" : group[0] === "import" ? "Usage" : "Energy sent";
+    const meter = `The ${group.join(" and ")} meter${both ? "s" : ""}`;
+    return from
+      ? `${meter} ${both ? "have" : "has"} given no reading since ${from}. ${what} since then ${both ? "are" : "is"} not counted yet.`
+      : `${meter} ${both ? "give" : "gives"} no reading. ${what} ${both ? "are" : "is"} not counted until ${both ? "they do" : "it does"}.`;
+  }).join(" ");
+}
+
+/** The usage of this cycle. Just over the limit it does not read as the limit itself. */
+export function usageText(data) {
+  if (uncounted(data)) return UNKNOWN;
+  return data.over && Math.round(data.usage) === data.limit.value ? String(amount(data.usage)) : kwhText(data.usage);
+}
+
+/** The bill so far. */
+export const totalText = (data) => money(uncounted(data) ? null : data.bill.total);
+
+/** The energy sent to TNB in this cycle, and the credit for it. */
+export function solarTexts(data) {
+  const none = unsent(data);
+  return {
+    sent: none ? UNKNOWN : energyText(data.nem.exported),
+    // On the bill it is a line below zero. Here the name says that it is a credit.
+    credit: money(none || uncounted(data) ? null : 0 - data.bill.solar_credit),
+  };
+}
+
+const CREDIT = ({ export: exports }) => (exports ? "solar credit" : "credit");
 
 /** Where usage stands against the limit. `label` is the flag's text, and empty well below it. */
 export function limitText(data) {
   const { usage, over, near, extra } = data;
   const limit = data.limit.value;
+  const unknown = silent(data, "import");
   if (over) {
     // Over, but nothing extra to pay, as when an AFA rebate cancels the other charges.
-    const cost = extra ? `: ${extra > 0 ? "+" : ""}${money(extra)} on this bill` : "";
+    // The credit can cover a part of it, and then this is not what the bill goes up by.
+    const cost = extra ? `: ${extra > 0 ? "+" : ""}${money(extra)} ${data.extra_paid === false ? `before ${CREDIT(data)}` : "on this bill"}` : "";
+    const more = `${amount(usage - limit)} kWh over the limit`;
     return {
-      title: `${amount(usage - limit)} kWh over the limit`,
+      title: unknown ? `At least ${more}` : more,
       line: "AFA, the retail charge and service tax now apply.",
       label: `AFA limit passed${cost}`,
       flag: "over",
     };
   }
+  if (unknown) {
+    const counted = usage ? `${usageText(data)} kWh is counted so far, and the limit is ${limit} kWh. The real usage can be higher.`
+      : `No usage is counted yet in this cycle. The limit is ${limit} kWh.`;
+    return { title: "Not known right now", line: counted, label: "", flag: "none" };
+  }
   const left = amount(Math.max(0, limit - usage));
   const title = left === 0 ? "Exactly at the limit" : near ? `${left} kWh before the limit` : "Below the limit";
   return {
     title,
-    line: near
-      ? `Above ${limit} kWh, AFA, the retail charge and service tax apply.`
+    line: extra
+      // In a cycle over a month end, each month has its own limit.
+      ? "AFA, the retail charge and service tax on this bill are for the earlier month of this cycle, which had a lower limit."
+      : near ? `Above ${limit} kWh, AFA, the retail charge and service tax apply.`
       : `${left} kWh left before AFA, the retail charge and service tax start.`,
     label: near ? `${left} kWh left` : "",
     flag: near ? "near" : "none",
@@ -182,14 +270,13 @@ export function limitSpan({ limit, updated }) {
   const { value, until, confirmed } = limit;
   if (!confirmed) return `${value} kWh, not confirmed yet`;
   if (!until) return `${value} kWh`;
-  const year = until.slice(0, 4);
-  return `${value} kWh until ${dateText(until)}${year === updated.slice(0, 4) ? "" : ` ${year}`}`;
+  return `${value} kWh until ${dateText(until)}${otherYear(until, updated)}`;
 }
 
 /** "today" next to the data's own date, or else "on 5 December". Both times carry Home Assistant's offset. */
 function when(time, updated) {
   if (time.slice(0, 10) === updated.slice(0, 10)) return "today";
-  return `on ${dateText(time)}`;
+  return `on ${dateText(time)}${otherYear(time, updated)}`;
 }
 
 /** The AFA rate and where it comes from. */
@@ -229,11 +316,12 @@ export const rateProblem = (text) => readRate(text).problem ?? "";
 
 /** The bill, line by line. `kind` is "charge", "rebate", "credit", or "extra" for what passing the limit costs. */
 export function billRows(data) {
-  const bill = data.bill;
+  const nothing = Object.fromEntries(Object.keys(data.bill).map((key) => [key, null]));
+  const bill = uncounted(data) ? nothing : unsent(data) ? { ...data.bill, solar_credit: null } : data.bill;
   const row = (name, value, kind = "charge") => ({ name, value, kind: value < 0 && kind !== "credit" ? "rebate" : kind });
   const extra = (name, value) => row(name, value, data.over && value > 0 ? "extra" : "charge");
   // After the export sensor is removed, the running cycle's credit still counts, so it keeps a line.
-  const credit = data.export ? "Solar credit" : bill.solar_credit ? "Credit from earlier this cycle" : null;
+  const credit = data.export ? "Solar credit" : data.bill.solar_credit ? "Credit from earlier this cycle" : null;
   return [
     row("Energy", bill.energy),
     row("Capacity and network", bill.capacity_network),
@@ -247,10 +335,11 @@ export function billRows(data) {
 }
 
 /** What passing the limit does to this bill. Empty when it does nothing. */
-export function billNote({ over, extra }) {
-  const charges = "AFA, retail charge and service tax";
-  if (extra) return `${charges} ${extra > 0 ? "add" : "take off"} ${money(Math.abs(extra))}.`;
-  return over ? "" : `${charges} are RM0 up to the limit.`;
+export function billNote(data) {
+  const { over, extra } = data, charges = "AFA, retail charge and service tax";
+  const before = data.extra_paid === false ? ` before ${CREDIT(data)}` : "";
+  if (extra) return `${charges} ${extra > 0 ? "add" : "take off"} ${money(Math.abs(extra))}${before}.`;
+  return over || silent(data, "import") ? "" : `${charges} are RM0 up to the limit.`;
 }
 
 // ---- history ----
@@ -312,21 +401,23 @@ export function dayWords(bar, { open, exports }) {
   return { import: used === null ? "no data" : used === 0 ? none : energyText(used), export: out ? energyText(sent) : "" };
 }
 
+/** The name over a day's numbers. Without any number there is nothing "so far" either. */
+export const dayTitle = (bar, about) =>
+  dayName(bar.day, about.today, about.open && (known(bar.import) || dayWords(bar, about).export !== ""));
+
 /** A day in words. `after` is afterGap(). */
 export function dayText(bar, about) {
-  const { today, open, after } = about, words = dayWords(bar, about), out = words.export;
-  // Without any number there is nothing "so far" either.
-  const name = dayName(bar.day, today, open && (known(bar.import) || out !== ""));
+  const words = dayWords(bar, about), out = words.export, name = dayTitle(bar, about);
   let used = words.import;
   if (bar.import > 0) used += " from TNB";
   else if (out && bar.import !== 0) used = `from TNB ${used}`;
   const sent = out && (known(bar.export) ? `, ${out} to TNB` : `, to TNB ${out}`);
-  return `${name}: ${used}${sent}${after ? `. ${AFTER_GAP}` : ""}`;
+  return `${name}: ${used}${sent}${about.after ? `. ${AFTER_GAP}` : ""}`;
 }
 
 /** The period of a past bill, with the year when it is not this one. */
 export function billPeriod({ key, start, end }, updated) {
-  const year = (iso) => (iso.slice(0, 4) === updated.slice(0, 4) ? "" : ` ${iso.slice(0, 4)}`);
+  const year = (iso) => otherYear(iso, updated);
   const month = (iso) => MONTHS[Number(iso.slice(5, 7)) - 1];
   if (!start || !end) {
     // Entries of 4.5.0 have no dates, only the month or the day they start.
@@ -355,11 +446,8 @@ export function niceTop(value) {
 const HOUR = 3600000;
 export const isOld = (updated, now) => now - new Date(updated) > HOUR;
 
-/** `updated` carries Home Assistant's offset, so its own date and time are the ones to show. */
 export function lastUpdated(updated, now, timeZone) {
-  const [hour, minute] = updated.slice(11, 16).split(":");
-  const time = `${hour % 12 || 12}:${minute} ${hour < 12 ? "AM" : "PM"}`;
-  return `Last updated ${updated.slice(0, 10) === local(now, timeZone).date ? "today" : `on ${dateText(updated)}`} at ${time}`;
+  return `Last updated ${updated.slice(0, 10) === local(now, timeZone).date ? "today" : `on ${dateText(updated)}`} at ${clockText(updated)}`;
 }
 
 /** When the red breathes: at first sight above the limit and when the limit is passed, never on an update. */

@@ -30,6 +30,7 @@ export class Feed {
   #clock = null;
   #peeking = new Set(); // Cards off the page that wait for the request that is under way.
   #asked = 0;
+  #broken = new WeakSet(); // Cards that could not be drawn, which the log has already.
 
   /** A card on the page got a new hass. */
   see(hass, card) {
@@ -97,7 +98,7 @@ export class Feed {
     else if (this.cards.size) this.#plan();
     if (!this.#busy) this.#peeking.clear();
     this.#render();
-    for (const card of waiting) card.render();
+    for (const card of waiting) this.#draw(card);
   }
 
   /** The states that change with each update. */
@@ -107,8 +108,10 @@ export class Feed {
       (entities.last_update ? [entities.last_update] : Object.values(entities)).map((id) => hass.states[id]?.state)).join();
   }
 
+  /** A disabled entry is not waited for: when it is back, the next update of another one brings it. */
   get #ok() {
-    return !this.#failed && this.entries?.length > 0 && this.entries.every((entry) => entry.state === "ok");
+    const wanted = (this.entries ?? []).filter((entry) => !entry.disabled);
+    return !this.#failed && wanted.length > 0 && wanted.every((entry) => entry.state === "ok");
   }
 
   /** Ask again later, less and less often, for as long as something is not ok. */
@@ -119,7 +122,18 @@ export class Feed {
   }
 
   #render() {
-    for (const card of this.cards) card.render();
+    for (const card of this.cards) this.#draw(card);
+  }
+
+  /** One card that fails must not stop the others. */
+  #draw(card) {
+    try {
+      card.render();
+    } catch (error) {
+      if (this.#broken.has(card)) return;
+      this.#broken.add(card);
+      console.error("TNB Calculator: a card could not be drawn.", error);
+    }
   }
 }
 
@@ -163,7 +177,7 @@ const CSS = `
   .top h2 { font-size: 16px; font-weight: 600; }
   .sub, .old, .who { color: var(--secondary-text-color); }
   .fade { display: flex; flex-direction: column; gap: 14px; }
-  .stale .fade { opacity: .7; filter: saturate(.35); }
+  .stale .fade, .silent .fade { opacity: .7; filter: saturate(.35); }
   /* On top of the card's own border, so the line is 2 px whatever the theme. */
   .edge {
     display: none; position: absolute; inset: calc(-1 * var(--border)); border-radius: var(--radius);
@@ -196,11 +210,12 @@ export class TnbCard extends HTMLElement {
   static css = "";
   static size = 5; // In rows of 50 px, for the masonry view.
   static minColumns = 9; // Of 12, for the sections view. On a phone that is about 230 to 280 px.
+  static meters = []; // Those that its numbers come from. Without a reading the card says so and fades.
   static hiddenWords = ""; // Said in the dashboard editor by a card that shows() hides.
 
   static get markup() {
     return `<div class="pad"><div class="row top"><h2>${this.title}</h2><span class="sub" data-t="side"></span></div>
-      <p class="who" data-t="who" hidden></p><p class="old" data-t="old" hidden></p><div class="fade">${this.content}</div></div>`;
+      <p class="who" data-t="who" hidden></p><p class="old" data-t="old" hidden></p><p class="old" data-t="silent" hidden></p><div class="fade">${this.content}</div></div>`;
   }
 
   static getConfigElement() {
@@ -368,6 +383,9 @@ export class TnbCard extends HTMLElement {
     const zone = this.#zone.value, old = core.isOld(data.updated, now), several = this.feed.entries.length > 1;
     this.flag("stale", old);
     this.write("old", old ? core.lastUpdated(data.updated, now, zone) : "");
+    const gone = core.silentText(data, this.constructor.meters);
+    this.flag("silent", gone !== "");
+    this.write("silent", gone);
     this.write("who", several ? title : "");
     this.shadowRoot.querySelector("ha-card").setAttribute("aria-label", this.constructor.title + (several ? `, ${title}` : ""));
     this.fill({ entry, data, settings, entities, states: hass.states, now, zone });
@@ -417,6 +435,7 @@ const BREATH = 3000; // As long as the red's animation in tnb-scene.js.
 
 class HomeCard extends TnbCard {
   static title = "Home energy";
+  static meters = ["import", "export"];
   static size = 10;
   static minColumns = 12; // Below 280 px the words would cover the flag.
   static css = `
@@ -450,6 +469,8 @@ class HomeCard extends TnbCard {
       .house, .about, .stats { --side: clamp(16px, 2cqw, 24px); }
       .label { left: clamp(12px, 2cqw, 24px); bottom: clamp(12px, 1.7cqw, 20px); font-size: clamp(14px, 1.4cqw, 17px); }
     }
+    /* The live power goes on without the meter. Only what it counted is old. */
+    .stale .stats, .silent .stats .count, .uncounted .scene [data-p="usage"], .uncounted .scene [data-p="limit"] { opacity: .7; filter: saturate(.35); }
     .about p { padding: 10px var(--side) 0; }
     .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(108px, 1fr)); gap: 12px; padding: 16px var(--side) 20px; }
     .stats div { display: flex; flex-direction: column-reverse; justify-content: flex-end; }
@@ -466,7 +487,7 @@ class HomeCard extends TnbCard {
     return `<div class="house">${scene.sceneMarkup()}
       <div class="words"><h2 data-t="title"></h2><p data-t="line"></p></div>
       <div class="label" data-t="label" hidden></div></div>
-      <div class="about"><p class="who" data-t="who" hidden></p><p class="old" data-t="old" hidden></p></div><dl class="stats fade"></dl><div class="glow" aria-hidden="true"></div>`;
+      <div class="about"><p class="who" data-t="who" hidden></p><p class="old" data-t="old" hidden></p><p class="old" data-t="silent" hidden></p></div><dl class="stats"></dl><div class="glow" aria-hidden="true"></div>`;
   }
 
   #breath = new core.Breath();
@@ -490,36 +511,37 @@ class HomeCard extends TnbCard {
   fill({ data, settings, states, now, zone }) {
     const flow = core.flow({ data, settings, states });
     const limit = core.limitText(data), { title, line } = core.headline(data, flow, now, zone);
-    const weather = states[settings.weather]?.state;
+    const weather = states[settings.weather]?.state, peak = core.isPeak(data, now, zone), silent = data.meters?.import?.ok === false;
     this.write("title", title);
     this.write("line", line);
     this.write("label", data.over ? limit.label : "");
     scene.paint(this.shadowRoot, scene.sceneView({
       hour: core.sceneHour(now, states["sun.sun"], zone), weather: core.weatherKind(weather), lightning: scene.hasLightning(weather),
-      usage: data.usage, limit: data.limit.value, over: data.over, near: data.near, label: limit.label,
-      solar: data.solar, flow, peak: data.peak_now, decoration: core.decoration(data.holiday),
+      usage: data.usage, limit: data.limit.value, over: data.over, near: limit.flag === "near", label: limit.label, silent,
+      solar: data.solar, flow, peak, decoration: core.decoration(core.holidayNow(data, now, zone)),
     }));
-    this.list(this.shadowRoot.querySelector(".stats"), STAT, this.#stats(data, settings, flow), (node, [name, value, colour]) => {
+    this.list(this.shadowRoot.querySelector(".stats"), STAT, this.#stats(data, settings, flow, peak, core.rateNow(data, now, zone)), (node, [name, value, colour]) => {
       const [dt, dd] = node.children;
       dt.textContent = name;
       dd.textContent = value;
       dd.setAttribute("class", colour);
     });
     this.flag("over", data.over);
-    this.flag("near", data.near);
+    this.flag("near", limit.flag === "near");
+    this.flag("uncounted", silent); // The import meter's. The drawing has nothing of the export meter.
     this.#over = data.over;
     this.looked();
   }
 
   /** The key numbers: name, value, colour. What this home does not measure is left out. */
-  #stats(data, settings, flow) {
+  #stats(data, settings, flow, peak, rate) {
     const solar = data.solar && settings.solar_power, grid = settings.grid_power, out = flow.dir === "out";
     return [
       solar && ["Solar", core.powerText(flow.solar), "gold"],
       solar && grid && ["Home", core.powerText(flow.home), ""],
-      grid && [out ? "To TNB" : "From TNB", core.powerText(flow.grid), out ? "gold" : data.peak_now ? "orange" : "blue"],
-      ["Energy rate now", `RM${data.rates.now.toFixed(4)}`, data.peak_now ? "orange" : ""],
-      ["Bill so far", core.money(data.bill.total), data.over ? "red" : ""],
+      grid && [out ? "To TNB" : "From TNB", core.powerText(flow.grid), out ? "gold" : peak === null ? "" : peak ? "orange" : "blue"],
+      ["Energy rate now", rate === null ? "—" : `RM${rate.toFixed(4)}`, peak ? "orange" : ""],
+      ["Bill so far", core.totalText(data), data.over ? "count red" : "count"],
     ].filter(Boolean);
   }
 
@@ -540,6 +562,7 @@ class HomeCard extends TnbCard {
 
 class AfaCard extends TnbCard {
   static title = "AFA limit";
+  static meters = ["import"];
   static size = 8;
   static content = `
     <div class="tank"><div class="water"><svg class="wave" viewBox="0 0 800 14" preserveAspectRatio="none" aria-hidden="true">
@@ -564,17 +587,17 @@ class AfaCard extends TnbCard {
   `;
 
   fill({ data }) {
-    const { usage, limit } = data, { title, line } = core.limitText(data);
+    const { usage, limit } = data, { title, line, flag } = core.limitText(data);
     this.write("side", core.limitSpan(data));
     this.write("mark", `Limit ${limit.value}`);
-    this.write("usage", core.kwhText(usage));
+    this.write("usage", core.usageText(data));
     this.write("since", `kWh since ${core.dateText(data.cycle.start)}`);
     this.write("state", title);
     this.write("line", line);
     const level = limit.value > 0 ? Math.min(100, usage / limit.value * 80) : usage > 0 ? 100 : 0;
     this.shadowRoot.querySelector(".water").style.setProperty("--level", `${round(level)}%`);
     this.flag("over", data.over);
-    this.flag("near", data.near);
+    this.flag("near", flag === "near");
   }
 }
 
@@ -586,6 +609,7 @@ const LINE = `<div class="line"><div class="row"><dt></dt><dd></dd></div><div cl
 
 class BillCard extends TnbCard {
   static title = "Bill so far";
+  static meters = ["import", "export"];
   static size = 10;
   static content = `<p class="total" data-t="total"></p><dl class="lines"></dl><p class="sub" data-t="note"></p>`;
   static css = `
@@ -603,7 +627,7 @@ class BillCard extends TnbCard {
   fill({ data }) {
     const rows = core.billRows(data), most = Math.max(...rows.map((row) => Math.abs(row.value)));
     this.write("side", core.cycleText(data.cycle));
-    this.write("total", core.money(data.bill.total));
+    this.write("total", core.totalText(data));
     this.write("note", core.billNote(data));
     this.list(this.shadowRoot.querySelector(".lines"), LINE, rows, (node, { name, value, kind }) => {
       node.querySelector("dt").textContent = name;
@@ -878,6 +902,7 @@ const SLOT = 100 / DAYS;
 
 class HistoryCard extends TnbCard {
   static title = "History";
+  static meters = ["import", "export"];
   static size = 14;
   static content = `<div class="parts">
     <section><p class="head" data-t="head" hidden></p><p class="sub" data-t="none" hidden></p><dl class="bills"></dl></section>
@@ -898,6 +923,9 @@ class HistoryCard extends TnbCard {
   static css = `
     ha-card { --in: #257de0; --out: #c98500; --theirs: #00937c; }
     ha-card.dark { --in: #338ced; --out: #d28e05; --theirs: #00a888; }
+    /* Past bills do not change when a meter gives no reading. */
+    .silent:not(.stale) .fade { opacity: 1; filter: none; }
+    .silent:not(.stale) .daily { opacity: .7; filter: saturate(.35); }
     .parts { display: grid; gap: 24px; }
     section { min-width: 0; }
     @container (min-width: 700px) { .parts { grid-template-columns: 1fr 1fr; gap: 32px; } }
@@ -1082,7 +1110,7 @@ class HistoryCard extends TnbCard {
   #read() {
     const root = this.shadowRoot, index = this.#index(), bar = this.#bars[index], about = this.#about(index);
     const words = core.dayWords(bar, about);
-    this.write("day", core.dayName(bar.day, about.today, about.open));
+    this.write("day", core.dayTitle(bar, about));
     this.write("in", words.import);
     this.write("out", words.export);
     root.querySelector('[data-t="sent"]').hidden = words.export === "";
@@ -1100,6 +1128,7 @@ const round2 = (value) => Math.round(value * 100) / 100;
 
 class SolarCard extends TnbCard {
   static title = "Solar";
+  static meters = ["import", "export"]; // The credit is never more than the charges of the usage.
   static size = 5;
   static hiddenWords = "This card needs an export sensor. Without it, the card is hidden on the dashboard.";
   static content = `<p class="sent"><b data-t="sent"></b> <span data-t="since"></span></p>
@@ -1117,11 +1146,11 @@ class SolarCard extends TnbCard {
   }
 
   fill({ data }) {
+    const { sent, credit } = core.solarTexts(data);
     this.write("side", core.cycleText(data.cycle));
-    this.write("sent", core.energyText(data.nem.exported));
+    this.write("sent", sent);
     this.write("since", `sent to TNB since ${core.dateText(data.cycle.start)}`);
-    // On the bill it is a line below zero. Here the name says that it is a credit.
-    this.write("credit", core.money(0 - data.bill.solar_credit));
+    this.write("credit", credit);
     this.write("balance", core.energyText(data.nem.balance));
   }
 }

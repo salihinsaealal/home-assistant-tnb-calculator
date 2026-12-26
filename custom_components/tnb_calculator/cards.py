@@ -64,11 +64,25 @@ async def _ours(resources: Any) -> list[dict[str, Any]]:
     ]
 
 
-def _warn(hass: HomeAssistant) -> None:
-    """Say once per start that the cards did not load."""
-    if not hass.data.get(_WARNED):
-        hass.data[_WARNED] = True
-        _LOGGER.warning("Could not load the TNB Calculator dashboard cards", exc_info=True)
+def _report(hass: HomeAssistant, message: str, error: Exception | None) -> None:
+    """Warn once per start that something went wrong; after that only for debugging."""
+    level = logging.DEBUG if hass.data.get(_WARNED) else logging.WARNING
+    hass.data[_WARNED] = True
+    _LOGGER.log(level, message, exc_info=error)
+
+
+def _inject(hass: HomeAssistant, url: str) -> bool:
+    """Load the cards as a script on every page. False without `frontend:`."""
+    if hass.data.get(_INJECTED):
+        return True
+    if add_extra_js_url is None:
+        return False
+    try:
+        add_extra_js_url(hass, url)
+    except KeyError:  # its list of scripts is not there
+        return False
+    hass.data[_INJECTED] = True
+    return True
 
 
 async def async_register_cards(hass: HomeAssistant) -> None:
@@ -90,6 +104,7 @@ async def async_register_cards(hass: HomeAssistant) -> None:
                 url = hass.data[DATA_URL] = f"{CARDS_FILE}?v={digest}-{secrets.token_hex(4)}"
 
             mode, resources = _lovelace(hass)
+            error = None
             if mode == "storage" and resources is not None:
                 try:
                     ours = await _ours(resources)
@@ -102,14 +117,27 @@ async def async_register_cards(hass: HomeAssistant) -> None:
                         for extra in ours[1:]:
                             await resources.async_delete_item(extra["id"])
                     return
-                except Exception:  # noqa: BLE001 - the script below still loads the cards
-                    _warn(hass)
+                except Exception as ex:  # noqa: BLE001 - the script below still loads the cards
+                    error = ex
 
-            if not hass.data.get(_INJECTED):
-                add_extra_js_url(hass, url)
-                hass.data[_INJECTED] = True
-        except Exception:  # noqa: BLE001 - never let the cards break setup
-            _warn(hass)
+            if not _inject(hass, url):
+                _report(
+                    hass,
+                    "Could not load the TNB Calculator dashboard cards: Home Assistant runs "
+                    "without its frontend. The bills are not affected",
+                    None,
+                )
+                if error:
+                    _LOGGER.debug("Their dashboard resource failed too", exc_info=error)
+            elif error:
+                _report(
+                    hass,
+                    "Could not add the TNB Calculator dashboard cards to the dashboard "
+                    "resources. They are loaded as a script on every page instead",
+                    error,
+                )
+        except Exception as ex:  # noqa: BLE001 - never let the cards break setup
+            _report(hass, "Could not load the TNB Calculator dashboard cards", ex)
 
 
 async def async_unregister_cards(hass: HomeAssistant) -> None:

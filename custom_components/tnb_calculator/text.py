@@ -15,6 +15,7 @@ from .const import (
     AFA_AUTO_FETCH_API_URL,
 )
 from .entity import KeepsName, device_info, entity_id
+from .sensor import _is_own_server
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -82,7 +83,8 @@ class TNBAFAApiUrlText(KeepsName, CoordinatorEntity, TextEntity):
         return {
             "current_url": link.url if link else "(not set)",
             "default_url": AFA_AUTO_FETCH_API_URL,
-            "effective_url": link.url if link else AFA_AUTO_FETCH_API_URL,
+            # The default server's rate is never used: TNB's own file comes first.
+            "effective_url": link.url if link and _is_own_server(link.url) else None,
             "note": (
                 "The AFA rate from this link is used instead of TNB's, and fetched "
                 "again every week. Leave empty to use TNB's rate."

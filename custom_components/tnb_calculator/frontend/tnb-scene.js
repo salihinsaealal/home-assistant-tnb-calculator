@@ -35,7 +35,7 @@ const METER = {
   near: { rim: "#ffc02e", face: "#141a20", track: "#36414b", ring: "#f2b84b", ink: "#c5ced6" },
   over: { rim: "#ff2d2d", face: "#a30010", track: "#6e000b", ring: "#ffffff", ink: "#ffffff" },
 };
-const SELLING = "#ffc94d", PEAK = "#ff6f4a", OFF_PEAK = "#62a4ff";
+const SELLING = "#ffc94d", PEAK = "#ff6f4a", OFF_PEAK = "#62a4ff", NOT_KNOWN = "#dfe6ec";
 const SOLAR_FROM = 40; // W. Less than this is only the inverter's own noise.
 
 const round = (value, digits) => Number(value.toFixed(digits));
@@ -64,7 +64,7 @@ export function hasLightning(condition) {
  * `decoration` from decoration(), and `label` from limitText(): the flag says it when near the limit.
  */
 export function sceneView({
-  hour: time, weather, lightning, usage, limit, over, near, label, solar, flow, peak, decoration,
+  hour: time, weather, lightning, usage, limit, over, near, label, solar, flow, peak, decoration, silent,
 }) {
   const hour = time % 24;
   const wx = WX[weather], clear = weather === "clear", rain = weather === "rain";
@@ -75,13 +75,16 @@ export function sceneView({
   const state = over ? "over" : near ? "near" : "none";
   const making = solar && flow.solar > SOLAR_FROM;
   const out = flow.dir === "out";
+  // Nothing counted by a meter that gives no reading is not 0. Just over the limit does not read as the limit.
+  const whole = Math.round(usage), about = silent && !usage ? "—"
+    : over && whole === limit ? Math.ceil(Math.round(usage * 1e6) / 1e5) / 10 : whole;
   const used = limit > 0 ? (usage / limit) * 100 : usage > 0 ? 100 : 0;
   return {
     title: [
       solar ? "House with solar panels." : "House.",
       making && "The panels are making power.",
       flow.dir && (out ? "Power flows out to TNB." : "Power flows in from TNB."),
-      `${Math.round(usage)} of ${limit} kWh used.`,
+      about === "—" ? "The usage is not known." : `${about} of ${limit} kWh ${silent ? "counted so far" : "used"}.`,
       over && "The red flag is up: usage is over the AFA limit.",
       near && !over && `The amber flag is at half mast: ${label} before the AFA limit.`,
     ].filter(Boolean).join(" "),
@@ -115,12 +118,12 @@ export function sceneView({
     solarDots: Boolean(making),
     // Speed in steps, because each change of it makes the dots jump. Null when nothing flows or nobody knows.
     gridDots: flow.dir && {
-      colour: out ? SELLING : peak ? PEAK : OFF_PEAK,
+      colour: out ? SELLING : peak === null ? NOT_KNOWN : peak ? PEAK : OFF_PEAK,
       out,
       seconds: round(2.2 - Math.min(1.5, Math.abs(flow.grid) / 1100), 1),
     },
     flag: { ...FLAG[state], text: over ? `OVER ${limit}` : near ? label : "" },
-    meter: { ...METER[state], usage: String(Math.round(usage)), limit: `of ${limit}`, full: round(within(used, 0, 100), 2) },
+    meter: { ...METER[state], usage: String(about), limit: `of ${limit}`, full: round(within(used, 0, 100), 2) },
     over: Boolean(over),
     decoration,
   };
@@ -246,8 +249,8 @@ ${many(oilLamp, [590, 470], [762, 470], [580, 518], [790, 520], [516, 430], [562
 
 const drops = (list, width, opacity, name) => {
   const path = each(list, (x, y, length) => `M${x} ${y} l-${Math.round(length * 0.28)} ${length}`);
-  // The same drops again above the picture: they are in place when the first ones have fallen out of it.
-  return `<g class="${name}" stroke="#dbe9f2" stroke-width="${width}" opacity="${opacity}"><path d="${path}"/><path transform="translate(0 -540)" d="${path}"/></g>`;
+  // The same drops again, one whole fall back: at the end of a loop they are where the first ones were at its start.
+  return `<g class="${name}" stroke="#dbe9f2" stroke-width="${width}" opacity="${opacity}"><path d="${path}"/><path transform="translate(151 -540)" d="${path}"/></g>`;
 };
 
 // Each dot with a soft glow around it. Without a colour here it takes the group's.
