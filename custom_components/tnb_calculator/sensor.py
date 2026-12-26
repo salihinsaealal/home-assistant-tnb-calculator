@@ -6,6 +6,7 @@ import logging
 import math
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlsplit
@@ -77,6 +78,7 @@ from .rates import (
     BUILT_IN,
     MAX_AFA_RATE,
     MAX_THRESHOLD_KWH,
+    AfaLink,
     Published,
     Threshold,
     UserAfa,
@@ -110,7 +112,8 @@ STORAGE_VERSION = 1
 STORAGE_KEY = "tnb_calculator_monthly_data"
 
 HOLIDAY_RETRY_DELAY = timedelta(hours=1)
-RATE_RETRY_DELAY = timedelta(hours=1)  # of the weekly fetch
+RATE_RETRY_DELAY = timedelta(hours=1)  # of the weekly fetches
+AFA_LINK_MAX_AGE = timedelta(days=7)
 
 # The daily check of TNB's rates
 RATE_CHECK_INTERVAL = timedelta(hours=1)  # does nothing until the last success is old
@@ -161,6 +164,22 @@ def storage_key(import_entity: str) -> str:
     """Return the key of the storage file that belongs to an import meter."""
     storage_id = import_entity.replace(".", "_").replace("sensor_", "")
     return f"{STORAGE_KEY}_{storage_id}"
+
+
+def _failed_recently(failed_at: Optional[datetime]) -> bool:
+    """Whether a weekly fetch has to wait before it tries again."""
+    return failed_at is not None and (
+        timedelta(0) <= dt_util.now() - failed_at < RATE_RETRY_DELAY
+    )
+
+
+def _is_own_server(url: Any) -> bool:
+    """Whether a rate from there counts. The default server only repeats TNB's."""
+    try:
+        host = urlsplit(url or "").hostname
+    except (ValueError, TypeError, AttributeError):  # not a URL
+        return False
+    return host not in (None, urlsplit(AUTO_FETCH_API_URL).hostname)
 
 
 def _object(data: Any, key: str) -> Dict[str, Any]:
@@ -386,8 +405,13 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         # Which replacements of the import and export meter are done (their "at")
         self._moved_at: Optional[str] = None
         self._export_replaced_at: Optional[str] = None
-        # Where an API rate was fetched from. "api_url" cannot tell: it is also
-        # the text box for the URL to use next.
+        # The link in the text field, with its rate
+        self._afa_link: Optional[AfaLink] = None
+        # Why its last fetch failed, and when; not stored
+        self._afa_link_problem: Optional[str] = None
+        self._afa_link_failed_at: Optional[datetime] = None
+        # Where the API rate in the overrides was fetched from. "api_url" cannot
+        # tell: it is the URL that was named last, also by saving a link.
         self._afa_url: Optional[str] = None
 
         self._saved_data: Optional[Dict[str, Any]] = None  # what the file holds
@@ -627,14 +651,15 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 raise ValueError(f"expected text, got {type(data).__name__}")
             return data
 
-        def afa_override(data: Any) -> None:
+        def afa_rate(data: Any) -> float:
             if not _is_number(data) or not -1 <= data <= 1:
                 raise ValueError("not a rate")
+            return data
 
         def covered_afa(data: Any) -> Dict[str, Any]:
             covered = {key: data[key] for key in COVERED_KEYS}
             if covered["afa_rate"] is not None:
-                afa_override(covered["afa_rate"])
+                afa_rate(covered["afa_rate"])
             if covered["last_updated"] is not None:
                 timestamp(covered["last_updated"])
             if covered["source"] not in (
@@ -655,7 +680,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             data = dict(data)
             for name, parse in (
                 ("user_threshold", UserThreshold.from_dict),
-                ("afa_override", afa_override),
+                ("afa_override", afa_rate),
             ):
                 try:
                     if data.get(name) is not None:
@@ -727,18 +752,51 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                     UserAfa.from_dict,
                     None,
                 )
-            nothing = {
-                "afa_rate": None,
-                "source": (
-                    TARIFF_SOURCE_API if self._auto_fetch_enabled else TARIFF_SOURCE_DEFAULT
-                ),
-            }
             self._tariff_overrides = {
                 **stored,
                 **read(
-                    "rate below the own one", ext.get("covered_afa"), covered_afa, nothing
+                    "rate below the own one",
+                    ext.get("covered_afa"),
+                    covered_afa,
+                    self._no_afa_rate(),
                 ),
             }
+
+        # Last, because the rate that an own one covers can be the link's.
+        if "afa_link" in ext:
+            self._afa_link = read("AFA link", ext["afa_link"], AfaLink.from_dict, None)
+            return
+        # The text field of 4.5.x, which also showed the URL of the last fetch
+        stored = self._tariff_overrides
+        url = stored.get("api_url")
+        if not _is_own_server(url) or urlsplit(url).path.rstrip("/").endswith("/complete"):
+            return
+        link = {"url": url}
+        fetched = stored.get("source") == TARIFF_SOURCE_API and self._afa_url == url
+        if fetched:
+            link["rate"] = read(
+                "rate of the AFA link", stored.get("afa_rate"), afa_rate, None
+            )
+        if link.get("rate") is not None:  # without one, the link is fetched at once
+            link["fetched_at"] = read(
+                "time of the AFA link's rate", stored.get("last_updated"), timestamp, None
+            )
+        self._afa_link = read("AFA link of 4.5.x", link, AfaLink.from_dict, None)
+        if fetched and self._afa_link:
+            self._drop_fetched_afa()
+
+    def _no_afa_rate(self) -> Dict[str, Any]:
+        """Return what the tariff overrides hold when they have no AFA rate."""
+        source = TARIFF_SOURCE_API if self._auto_fetch_enabled else TARIFF_SOURCE_DEFAULT
+        return {"afa_rate": None, "source": source}
+
+    def _drop_fetched_afa(self) -> None:
+        """Remove a rate that the service fetched from the user's own server."""
+        if self._tariff_overrides.get("source") == TARIFF_SOURCE_API and _is_own_server(
+            self._afa_url
+        ):
+            self._tariff_overrides = {**self._tariff_overrides, **self._no_afa_rate()}
+            self._afa_url = None
 
     def _storage_data(self) -> Dict[str, Any]:
         """Return a copy of everything that is stored.
@@ -782,6 +840,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 ),
                 "user_afa": self._user_afa.to_dict() if self._user_afa else None,
                 "covered_afa": covered,
+                # Also without a link, or "api_url" would be taken over again.
+                "afa_link": self._afa_link.to_dict() if self._afa_link else None,
                 "moved_at": self._moved_at,
                 "export_replaced_at": self._export_replaced_at,
                 "afa_url": self._afa_url,
@@ -864,9 +924,20 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 # Unloaded during the fetch above. The next load counts the energy.
                 return self.data or {}
 
+            if self._afa_link_is_due(now):
+                await self._fetch_afa_link(refresh=False)
+                if self._stopped:
+                    return self.data or {}
+
             # If AFA source is API (simple endpoint) and full auto-fetch is disabled,
             # refresh AFA-only rate from /afa/simple at most once per week.
-            if not self._auto_fetch_enabled and self._tariff_overrides.get("source") == TARIFF_SOURCE_API:
+            # Not when the user has named the link since: that is fetched above,
+            # and its rate takes this one's place.
+            if (
+                not self._auto_fetch_enabled
+                and self._tariff_overrides.get("source") == TARIFF_SOURCE_API
+                and not self._link_was_named_last()
+            ):
                 last_updated_str = self._tariff_overrides.get("last_updated")
                 afa_should_refresh = False
                 if not last_updated_str:
@@ -1491,7 +1562,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         """Reset ALL tariff rates to the defaults.
         
         Clears all overrides (AFA, tariffs, etc.) and reverts to:
-        - AFA: TNB's rate of each month, without the user's own rate
+        - AFA: TNB's rate of each month, without the user's own rate or link
         - AFA threshold: TNB's, without the user's own value
         - ToU rates: 0.2852/0.2443/0.3852/0.3443
         - Non-ToU: 0.2703/0.3703
@@ -1510,6 +1581,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             "api_url": None,
         }
         self._afa_url = None
+        self._use_afa_link(None)
         self._user_afa = None
         self._user_threshold = None
         
@@ -1532,68 +1604,143 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         }
         
         Args:
-            api_url: Override URL (uses configured URL if not provided)
+            api_url: Override URL (uses the user's link, or else the configured URL,
+                if not provided)
             refresh: False when called from an update, which cannot start another one
             
         Returns:
             True if fetch was successful, False otherwise
         """
-        url = api_url or self._tariff_api_url
+        link = self._afa_link
+        url = api_url or (link.url if link else self._tariff_api_url)
         
         if not url:
             _LOGGER.warning("No tariff API URL configured")
             return False
         
+        if link and url == link.url:
+            self._tariff_overrides["api_url"] = url
+            return await self._fetch_afa_link(refresh)
+        
+        try:
+            afa_rate, effective_date = await self._download_afa(url)
+        except ValueError:  # logged already
+            return False
+        if self._stopped:
+            return False
+        
+        self.bring_up_to_date()
+        self._tariff_overrides = {
+            **self._tariff_overrides,
+            "afa_rate": afa_rate,
+            "source": TARIFF_SOURCE_API,
+            "last_updated": dt_util.now().isoformat(),
+            "api_url": url,
+        }
+        if effective_date is not None:
+            self._tariff_overrides["effective_date"] = effective_date
+        self._afa_url = url
+        await self._save_monthly_data()
+        if refresh:
+            await self.async_refresh()
+        return True
+
+    async def _download_afa(self, url: str) -> Tuple[float, Optional[str]]:
+        """Return the AFA rate at a URL and its effective date, if the reply has one.
+
+        Without a usable rate, raise ValueError with the reason, for the user.
+        """
         try:
             session = async_get_clientsession(self.hass)
             async with session.get(url, timeout=TARIFF_API_TIMEOUT) as response:
                 if response.status != 200:
-                    _LOGGER.error("AFA API returned status %d", response.status)
-                    return False
-                
+                    raise ValueError(f"HTTP status {response.status}")
                 data = await response.json()
-                
-                # Extract AFA rate from response
-                afa_rate = data.get("afa_rate")
-                if afa_rate is None:
-                    _LOGGER.error("AFA API response missing 'afa_rate' field")
-                    return False
-                
-                # Validate range
-                if not _is_number(afa_rate) or not (-1 <= afa_rate <= 1):
-                    _LOGGER.error("Invalid AFA rate from API: %s (must be -1 to 1)", afa_rate)
-                    return False
-                
-                overrides = {
-                    **self._tariff_overrides,
-                    "afa_rate": afa_rate,
-                    "source": TARIFF_SOURCE_API,
-                    "last_updated": dt_util.now().isoformat(),
-                    "api_url": url,
-                }
-                if "effective_date" in data:
-                    overrides["effective_date"] = data["effective_date"]
-                
-                _LOGGER.info(
-                    "AFA rate fetched from API - AFA: %.4f MYR/kWh (url: %s)",
-                    afa_rate,
-                    url
-                )
-                
-                self.bring_up_to_date()
-                self._tariff_overrides = overrides
-                self._afa_url = url
-                await self._save_monthly_data()
-                if refresh:
-                    await self.async_refresh()
-                return True
-                
-        except asyncio.TimeoutError:
-            _LOGGER.error("AFA API request timed out after %ds", TARIFF_API_TIMEOUT)
-            return False
+            afa_rate = data.get("afa_rate") if isinstance(data, dict) else None
+            if afa_rate is None:
+                raise ValueError("the reply has no afa_rate")
+            if not _is_number(afa_rate) or not (-1 <= afa_rate <= 1):
+                raise ValueError(f"{afa_rate!r:.50} is not a rate from -1 to 1")
         except Exception as ex:
-            _LOGGER.error("Failed to fetch AFA rate from API: %s", ex)
+            if isinstance(ex, asyncio.TimeoutError):
+                problem = f"no answer within {TARIFF_API_TIMEOUT} seconds"
+            else:
+                problem = str(ex) or type(ex).__name__
+            _LOGGER.error("Failed to fetch AFA rate from %s: %s", url, problem)
+            raise ValueError(problem) from ex
+        _LOGGER.info("AFA rate fetched from API - AFA: %.4f MYR/kWh (url: %s)", afa_rate, url)
+        return afa_rate, data.get("effective_date")
+
+    async def async_set_afa_link(self, url: str) -> None:
+        """Save the user's link to an AFA rate and fetch from it; "" removes it.
+
+        Until a new link answers, the rate stays as it was.
+        """
+        url, old, link = url.strip(), self._afa_link, None
+        if url:
+            try:
+                link = AfaLink.from_dict({"url": url})
+            except ValueError as ex:
+                raise ServiceValidationError(
+                    "The AFA link must be a web address that starts with http:// or https://"
+                ) from ex
+            if old and old.url == url:
+                link = old
+            elif old and _is_own_server(old.url):
+                link = replace(link, rate=old.rate)
+        self.bring_up_to_date()
+        self._use_afa_link(link)
+        self._tariff_overrides["api_url"] = url or None  # the text field of 4.5.x
+        if not link:
+            self._drop_fetched_afa()
+        _LOGGER.info("AFA link set to: %s", url or "(none)")
+        await self._save_monthly_data()
+        if link and self._afa_link == link:
+            await self._fetch_afa_link()
+        else:
+            await self.async_refresh()
+
+    def _use_afa_link(self, link: Optional[AfaLink]) -> None:
+        """Replace the link, and forget how the last fetch went."""
+        self._afa_link = link
+        self._afa_link_problem = self._afa_link_failed_at = None
+
+    def _link_was_named_last(self) -> bool:
+        """Whether the user named the link after any other URL."""
+        link = self._afa_link
+        return link is not None and self._tariff_overrides.get("api_url") == link.url
+
+    def _afa_link_is_due(self, now: datetime) -> bool:
+        """Whether to fetch from the link: weekly, and an hour after a failure."""
+        if self._afa_link is None or _failed_recently(self._afa_link_failed_at):
             return False
+        if self._afa_link.fetched_at is None:
+            return True
+        last = dt_util.as_utc(datetime.fromisoformat(self._afa_link.fetched_at))
+        return not timedelta(0) <= now - last < AFA_LINK_MAX_AGE
+
+    async def _fetch_afa_link(self, refresh: bool = True) -> bool:
+        """Fetch the rate of the user's link. If that fails, the old rate stays."""
+        url = self._afa_link.url
+        rate, problem = None, None
+        try:
+            rate, _ = await self._download_afa(url)
+        except ValueError as ex:
+            problem = str(ex)
+        if self._stopped or self._afa_link is None or self._afa_link.url != url:
+            return False
+        if problem:
+            self._afa_link_problem = problem
+            self._afa_link_failed_at = dt_util.now()
+        else:
+            self.bring_up_to_date()
+            self._use_afa_link(AfaLink(url, rate, dt_util.now().isoformat()))
+            if self._link_was_named_last():
+                self._drop_fetched_afa()
+            await self._save_monthly_data()
+        if refresh:
+            await self.async_refresh()
+        return not problem
 
     async def async_fetch_all_rates(
         self, api_url: Optional[str] = None, refresh: bool = True
@@ -1776,7 +1923,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             self._auto_fetch_enabled = False
             self._auto_fetch_last_error = None
             
-            # Reset ALL tariff overrides. The user's own AFA rate is not one.
+            # Reset ALL tariff overrides. The user's own AFA rate and link are not.
             self._tariff_overrides = {
                 "afa_rate": None,       # Will use the rate of each month
                 "tariffs": None,        # Will use hardcoded values
@@ -2435,44 +2582,39 @@ class TNBDataCoordinator(DataUpdateCoordinator):
     # RATES AND THRESHOLD
     # =========================================================================
 
-    def _afa_override(self) -> Optional[float]:
-        """Return the AFA rate that wins over TNB's, if there is one.
+    def _afa_in_force(self) -> Tuple[Optional[float], str, Optional[str]]:
+        """Return the AFA rate that wins over TNB's, its source, and its time.
 
-        That is the user's own rate, or else one from the webhook or the user's
-        own server. The default server only repeats what TNB publishes.
+        That is the user's own rate, or else one from the webhook or a URL given to
+        the service, or else the saved link's. Without any, the rate is None, and
+        the source and time are those of TNB's rates.
         """
         if self._user_afa:
-            return self._user_afa.rate
+            return self._user_afa.rate, "manual", self._user_afa.at
         rate = self._tariff_overrides.get("afa_rate")
-        if not _is_number(rate):
-            return None
-        if self._tariff_overrides.get("source") == TARIFF_SOURCE_API:
-            try:
-                host = urlsplit(self._afa_url or "").hostname
-            except ValueError:  # not a URL
-                return None
-            if host in (None, urlsplit(AUTO_FETCH_API_URL).hostname):
-                return None
-        return rate
+        if _is_number(rate):
+            at = self._tariff_overrides.get("last_updated")
+            if self._tariff_overrides.get("source") != TARIFF_SOURCE_API:
+                return rate, "webhook", at
+            if _is_own_server(self._afa_url):
+                return rate, "link", at
+        link = self._afa_link
+        if link and link.rate is not None and _is_own_server(link.url):
+            return link.rate, "link", link.fetched_at
+        return None, "tnb" if self._published_at else "built_in", self._published_at
+
+    def _afa_override(self) -> Optional[float]:
+        """Return the AFA rate that wins over TNB's, if there is one."""
+        return self._afa_in_force()[0]
 
     def afa_source(self) -> str:
         """Return where the AFA rate in force comes from."""
-        if self._user_afa:
-            return "manual"
-        if self._afa_override() is not None:
-            fetched = self._tariff_overrides.get("source") == TARIFF_SOURCE_API
-            return "link" if fetched else "webhook"
-        return "tnb" if self._published_at else "built_in"
+        return self._afa_in_force()[1]
 
     def afa_details(self) -> Dict[str, Any]:
         """Return the AFA rate in force today, and what tells whether it is old."""
-        today, source = dt_util.now().date(), self.afa_source()
-        if source == "manual":
-            last_checked = self._user_afa.at
-        elif source in ("webhook", "link"):
-            last_checked = self._tariff_overrides.get("last_updated")
-        else:
-            last_checked = self._published_at
+        today = dt_util.now().date()
+        _, source, last_checked = self._afa_in_force()
         return {
             "rate": self.rule_for(today).afa_rate,
             "source": source,
@@ -2481,10 +2623,20 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         }
 
     def tariff_source(self) -> str:
-        """Return the source of the tariffs, "manual" with an own AFA rate."""
-        if self._user_afa:
+        """Return the source of the tariffs, or of the user's AFA rate or link."""
+        source = self.afa_source()
+        if source == "manual":
             return TARIFF_SOURCE_MANUAL
+        if source == "link":
+            return TARIFF_SOURCE_API
         return self._tariff_overrides.get("source", TARIFF_SOURCE_DEFAULT)
+
+    def _tariff_last_updated(self) -> Optional[str]:
+        """Return the time that belongs to tariff_source()."""
+        _, source, last_checked = self._afa_in_force()
+        if source in ("manual", "link"):
+            return last_checked
+        return self._tariff_overrides.get("last_updated")
 
     def rule_for(self, day: date) -> MonthRule:
         """Return the threshold and AFA rate of a day's month."""
@@ -2538,10 +2690,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
 
     def rate_fetch_waiting(self) -> bool:
         """Whether the weekly fetch failed less than an hour ago."""
-        failed_at = self._rate_fetch_failed_at
-        return failed_at is not None and (
-            timedelta(0) <= dt_util.now() - failed_at < RATE_RETRY_DELAY
-        )
+        return _failed_recently(self._rate_fetch_failed_at)
 
     @callback
     def start_rate_checks(self, entry: ConfigEntry) -> None:
@@ -2907,11 +3056,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             "rate_import": 0.0,  # Not used in ToU (uses peak/offpeak instead)
             "rate_afa": afa_rate,
             "tariff_source": self.tariff_source(),
-            "tariff_last_updated": (
-                self._user_afa.at
-                if self._user_afa
-                else self._tariff_overrides.get("last_updated")
-            ),
+            "tariff_last_updated": self._tariff_last_updated(),
         }
 
     def _calculate_non_tou_costs(

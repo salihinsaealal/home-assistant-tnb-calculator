@@ -40,13 +40,10 @@ async def async_setup_entry(
 
 
 class TNBAFAApiUrlText(KeepsName, CoordinatorEntity, TextEntity):
-    """Text entity to configure AFA API URL for fetch_afa_rate service.
-    
-    This URL is used by:
-    - The fetch_afa_rate service (when no URL is passed)
-    - Weekly auto-fetch for AFA-only mode
-    
-    Leave empty to use the default: https://tnb.cikgusaleh.work/afa/simple
+    """The user's link to an AFA rate, which is used instead of TNB's.
+
+    It is fetched when it is saved, weekly, and by the fetch_afa_rate service
+    without a URL. An empty field means TNB's own rate.
     """
 
     _attr_icon = "mdi:api"
@@ -70,47 +67,26 @@ class TNBAFAApiUrlText(KeepsName, CoordinatorEntity, TextEntity):
 
     @property
     def native_value(self) -> str:
-        """Return the current AFA API URL."""
-        # Show empty by default. Only show a value once an AFA-specific URL has been set.
-        url = self.coordinator._tariff_overrides.get("api_url")
-        if not url:
-            return ""
-
-        # If the stored URL points to a generic or /complete endpoint, hide it in the text box
-        # so the user starts with an empty field.
-        if url.endswith("/complete"):
-            return ""
-
-        return url
+        """Return the saved link."""
+        link = self.coordinator._afa_link
+        return link.url if link else ""
 
     async def async_set_value(self, value: str) -> None:
-        """Set the AFA API URL."""
-        value = value.strip()
-        
-        if value:
-            # Validate URL format (basic check)
-            if not value.startswith(("http://", "https://")):
-                _LOGGER.warning("Invalid URL format: %s (must start with http:// or https://)", value)
-                return
-            
-            self.coordinator._tariff_overrides["api_url"] = value
-            _LOGGER.info("AFA API URL set to: %s", value)
-        else:
-            # Clear the URL - will fall back to default
-            self.coordinator._tariff_overrides["api_url"] = None
-            _LOGGER.info("AFA API URL cleared - will use default: %s", AFA_AUTO_FETCH_API_URL)
-        
-        # Save to storage
-        await self.coordinator._save_monthly_data()
-        self.async_write_ha_state()
+        """Save the link and use its rate, or remove it."""
+        await self.coordinator.async_set_afa_link(value)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Return extra state attributes."""
-        current_url = self.coordinator._tariff_overrides.get("api_url")
+        """Return the link, and how its last fetch went."""
+        link = self.coordinator._afa_link
         return {
-            "current_url": current_url or "(not set)",
+            "current_url": link.url if link else "(not set)",
             "default_url": AFA_AUTO_FETCH_API_URL,
-            "effective_url": current_url or AFA_AUTO_FETCH_API_URL,
-            "note": "Leave empty to use default URL. Used by fetch_afa_rate service and weekly auto-fetch.",
+            "effective_url": link.url if link else AFA_AUTO_FETCH_API_URL,
+            "note": (
+                "The AFA rate from this link is used instead of TNB's, and fetched "
+                "again every week. Leave empty to use TNB's rate."
+            ),
+            "problem": self.coordinator._afa_link_problem,
+            "last_fetched": link.fetched_at if link else None,
         }

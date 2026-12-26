@@ -12,10 +12,12 @@ import re
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 TARIFF_START = date(2025, 7, 1)
 MAX_AFA_RATE = 1.0  # RM/kWh, rebate or surcharge
 MAX_THRESHOLD_KWH = 5000
+MAX_URL = 255  # characters, the most that a text entity can show
 MAX_LINE = 500  # characters; matching a line takes the square of its length
 
 
@@ -131,6 +133,38 @@ class UserAfa:
             raise ValueError(f"Not a time: {at!r:.50}")
         datetime.fromisoformat(at)  # ValueError if it is not a time
         return cls(rate, at)
+
+
+@dataclass(frozen=True)
+class AfaLink:
+    """The user's link to an AFA rate, and the last rate fetched."""
+
+    url: str
+    rate: float | None = None  # RM/kWh; from the link before, until this one answers
+    fetched_at: str | None = None  # ISO time this link last gave a rate
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the JSON form used in storage."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Any) -> AfaLink:
+        """Read the JSON form. Only "url" is required."""
+        url = _field(data, "url")
+        if not isinstance(url, str) or len(url) > MAX_URL:
+            raise ValueError(f"Not a link: {url!r:.50}")
+        parts = urlsplit(url)
+        parts.port  # ValueError if it is not a port
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(f"Not a link: {url!r:.50}")
+        rate, fetched_at = data.get("rate"), data.get("fetched_at")
+        if rate is not None:
+            rate = _afa_rate(rate)
+        if fetched_at is not None:
+            if not isinstance(fetched_at, str):
+                raise ValueError(f"Not a time: {fetched_at!r:.50}")
+            datetime.fromisoformat(fetched_at)  # ValueError if it is not a time
+        return cls(url, rate, fetched_at)
 
 
 @dataclass(frozen=True)
