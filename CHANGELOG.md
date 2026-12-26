@@ -43,7 +43,7 @@ Bills are calculated as before.
 calculated as in 4.5.1. All entity IDs, their history and your totals stay.
 
 ### Before you update
-- **Make a backup** of Home Assistant first. 5.0 comes out as a pre-release first.
+- **Make a backup** of Home Assistant first.
 - **Coming from 4.5.0 or older?** Read the 4.5.1 notes below too. Your costs will change.
 - **Automations that target the whole TNB Calculator device** now reach only the entities that are
   still on that device, because the others moved to new devices. Choose the new device in the

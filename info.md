@@ -27,7 +27,7 @@ A Home Assistant integration to calculate your TNB (Tenaga Nasional Berhad) elec
 
 ### An animated dashboard, your own AFA rate, and tidy devices
 
-Bills are calculated as in v4.5.1. Your entity IDs, their history and your totals stay. v5 comes out as a pre-release first.
+Bills are calculated as in v4.5.1. Your entity IDs, their history and your totals stay.
 
 - **New dashboard** — An animated house shows your power flow, your meter and how close you are to the AFA limit. More cards show the bill, today's rates, the AFA rate, your history and solar. The cards come with the integration.
 - **Your own AFA rate** — Type it in the new **AFA Rate** field. It stays until you press **Use TNB's AFA Rate**, also in a new month.
