@@ -48,6 +48,8 @@ INDEX_URL = "https://www.mytnb.com.my/tariff/index.html"
 RATES_JS_BASE = "https://www.mytnb.com.my/tariff/js/rates.js"
 AFA_URL = "https://www.mytnb.com.my/tariff/index.html#afa"
 MIN_FETCH_INTERVAL = 600  # seconds between live fetches asked for over HTTP
+FETCH_TIMEOUT = 180  # seconds for one live fetch, browser fallback included
+CLOSE_TIMEOUT = 15  # further seconds to close the browser of a fetch cut off
 
 # Global cache (in-memory, backed by file)
 _cache: Dict[str, Any] = {}
@@ -208,6 +210,39 @@ def _seconds_until_fetch_allowed() -> int:
     return math.ceil(MIN_FETCH_INTERVAL - elapsed)
 
 
+def _seed_fetch_limit() -> None:
+    """Count the fetch behind the saved rates, so a restart keeps the limit."""
+    # A cache from before forecasts were flagged is fetched again at once.
+    if _cache.get("source") == "rates.js" and any(
+        "forecast" not in r for r in _cache.get("all_rates", [])
+    ):
+        return
+    try:
+        last = datetime.fromisoformat(_cache["last_scraped"])
+        if last <= datetime.now():
+            _retry_state["last_live_fetch"] = last
+    except (KeyError, TypeError, ValueError):
+        pass  # no time, or not one that can be compared
+
+
+async def _within_time_limit(fetch):
+    """Await a live fetch, but never keep the fetch lock waiting for good.
+
+    A fetch over FETCH_TIMEOUT is cancelled, which closes its browser. A browser
+    that does not close within CLOSE_TIMEOUT is abandoned.
+    """
+    task = asyncio.ensure_future(fetch)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=FETCH_TIMEOUT)
+        if done:
+            return task.result()
+        task.cancel()
+        await asyncio.wait({task}, timeout=CLOSE_TIMEOUT)
+        raise asyncio.TimeoutError(f"Fetch took longer than {FETCH_TIMEOUT} seconds")
+    finally:
+        task.cancel()  # does nothing to a finished task
+
+
 def _get_fetch_lock() -> asyncio.Lock:
     global _fetch_lock
     if _fetch_lock is None:
@@ -283,6 +318,36 @@ async def _scheduled_scraper():
         await asyncio.sleep(3600)
 
 
+async def _fetch_and_parse() -> Tuple[List[Dict[str, Any]], Dict[str, Any], str]:
+    """Fetch from TNB and return (rates, tariffs, source)."""
+    all_rates = []
+    tariffs = {}
+    source = "none"
+    
+    # Strategy 1: rates.js direct fetch (primary)
+    try:
+        logger.info("Attempting rates.js direct fetch...")
+        js_text = await _fetch_rates_js()
+        all_rates = _parse_fuel_by_month(js_text)
+        tariffs = _extract_tariffs_from_js(js_text)
+        source = "rates.js"
+        logger.info(f"rates.js fetch successful: {len(all_rates)} rates found")
+    except _RejectedRates:
+        raise  # the browser would show these months without their markers
+    except Exception as e:
+        logger.warning(f"rates.js fetch failed: {e}. Falling back to Playwright...")
+    
+    # Strategy 2: Playwright fallback (if rates.js failed)
+    if not all_rates:
+        logger.info("Attempting Playwright page scrape...")
+        body_text, debug_log = await _scrape_raw()
+        all_rates = _extract_rate_table(body_text) or _extract_rates(body_text)
+        tariffs = _extract_tariffs(body_text)
+        source = "playwright"
+    
+    return all_rates, tariffs, source
+
+
 async def _do_scrape_and_cache() -> Dict[str, Any]:
     """Perform scrape and update cache with validation.
 
@@ -295,31 +360,9 @@ async def _do_scrape_and_cache() -> Dict[str, Any]:
     
     logger.info("Starting scrape...")
     scrape_start = datetime.now()
-    all_rates = []
-    tariffs = {}
-    source = "none"
     
     try:
-        # Strategy 1: rates.js direct fetch (primary)
-        try:
-            logger.info("Attempting rates.js direct fetch...")
-            js_text = await _fetch_rates_js()
-            all_rates = _parse_fuel_by_month(js_text)
-            tariffs = _extract_tariffs_from_js(js_text)
-            source = "rates.js"
-            logger.info(f"rates.js fetch successful: {len(all_rates)} rates found")
-        except _RejectedRates:
-            raise  # the browser would show these months without their markers
-        except Exception as e:
-            logger.warning(f"rates.js fetch failed: {e}. Falling back to Playwright...")
-        
-        # Strategy 2: Playwright fallback (if rates.js failed)
-        if not all_rates:
-            logger.info("Attempting Playwright page scrape...")
-            body_text, debug_log = await _scrape_raw()
-            all_rates = _extract_rate_table(body_text) or _extract_rates(body_text)
-            tariffs = _extract_tariffs(body_text)
-            source = "playwright"
+        all_rates, tariffs, source = await _within_time_limit(_fetch_and_parse())
         
         if not all_rates:
             raise ValueError("All scrape strategies failed: no rates extracted")
@@ -494,6 +537,8 @@ def _parse_fuel_by_month(js_text: str) -> List[Dict[str, Any]]:
         return code.count("\n", 0, offset)
     
     entry_lines = {line_of(m.start()) for m in entries}
+    # A commented-out line: an entry, then at most a comma and a comment.
+    entry_only = re.compile(entry.pattern + r'\s*,?\s*(?://.*)?')
     marked = set()  # lines whose comment leaves their entries unconfirmed
     for offset, text in comments:
         if not block_start <= offset < block_end:
@@ -505,7 +550,10 @@ def _parse_fuel_by_month(js_text: str) -> List[Dict[str, Any]]:
         # A comment about forecasts on its own line could cover the entries
         # below it, which would then pass as confirmed. A commented-out entry
         # is just ignored.
-        elif "forecast" in text.lower() and not entry.match(text):
+        elif any(
+            "forecast" in part.lower() and not entry_only.fullmatch(part.strip())
+            for part in text.splitlines()
+        ):
             raise _RejectedRates(f"Unclear forecast comment: {text[:80]!r}")
     
     month_names = {
@@ -951,6 +999,7 @@ async def lifespan(app: FastAPI):
     
     # Load existing cache (instant — file read, no network)
     _load_cache()
+    _seed_fetch_limit()
     
     # Launch non-blocking startup scrape (server starts immediately)
     _startup_scrape_task = asyncio.create_task(_run_startup_scrape())
@@ -1674,7 +1723,10 @@ async def get_debug_data() -> Dict[str, Any]:
                 detail=f"TNB was contacted recently. Try again in {wait} seconds.",
             )
         _retry_state["last_live_fetch"] = datetime.now()
-        return await _debug_scrape()
+        try:
+            return await _within_time_limit(_debug_scrape())
+        except asyncio.TimeoutError as e:
+            raise HTTPException(status_code=504, detail=str(e))
 
 
 async def _debug_scrape() -> Dict[str, Any]:

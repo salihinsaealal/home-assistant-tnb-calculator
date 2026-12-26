@@ -48,7 +48,7 @@ curl http://localhost:8001/afa/simple
 
 ### `/refresh`
 
-TNB is contacted at most once per 10 minutes. Scheduled and failed fetches count towards this, and only one fetch runs at a time.
+TNB is contacted at most once per 10 minutes. Scheduled and failed fetches count towards this, and only one fetch runs at a time. A fetch that takes over 3 minutes is stopped and counts as failed.
 
 ```json
 {
