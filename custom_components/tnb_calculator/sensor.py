@@ -199,6 +199,16 @@ def _moved_storage(old: Any, own: Any, import_entity: str, at: str) -> Dict[str,
     return data
 
 
+def _log_dropped_jump(prefix: str, meter: Optional[MeterState]) -> None:
+    """Log the energy that goes with an old meter, because nobody can count it any more."""
+    if meter and meter.pending:
+        _LOGGER.warning(
+            "The jump of %.3f kWh on the old %s meter was not answered before the "
+            "meter was replaced or removed, so it is not counted",
+            meter.pending.kwh, prefix,
+        )
+
+
 def threshold_issue_id(entry_id: Optional[str]) -> str:
     """Return the ID of the notice that the threshold is not confirmed."""
     return f"threshold_unconfirmed_{entry_id}"
@@ -380,12 +390,15 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._published: Published = BUILT_IN
         self._published_at: Optional[str] = None
         self._user_threshold: Optional[UserThreshold] = None
+        # Which replacements of the import and export meter are done (their "at")
         self._moved_at: Optional[str] = None
+        self._export_replaced_at: Optional[str] = None
         # Where an API rate was fetched from. "api_url" cannot tell: it is also
         # the text box for the URL to use next.
         self._afa_url: Optional[str] = None
 
         self._saved_data: Optional[Dict[str, Any]] = None  # what the file holds
+        self._save_lock = asyncio.Lock()  # held while the file is written
         self._stopped = False  # the entry was unloaded
         self._holiday_fetch_failed_at: Optional[datetime] = None
         self._rate_fetch_failed_at: Optional[datetime] = None  # the weekly one
@@ -424,6 +437,11 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             "The import meter %s was replaced by %s: totals, history and settings are kept",
             old_entity, self._import_entity,
         )
+        meters = _object(_object(old_data or own_data, "ext"), "meters")
+        try:
+            _log_dropped_jump("import", MeterState.from_dict(meters.get("import")))
+        except ValueError:  # none stored, or damaged
+            pass
         return data
 
     async def async_is_saved(self) -> bool:
@@ -572,13 +590,15 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             self._daily_data_loaded = True
             # tariff_overrides already initialized in __init__ with defaults
 
-        if self.config.get(CONF_REPLACED_EXPORT):
+        replaced = self.config.get(CONF_REPLACED_EXPORT)
+        if replaced and self._export_replaced_at != replaced["at"]:
             self._forget_meter("export")
+            self._export_replaced_at = replaced["at"]
         self._monthly_data_loaded = True
 
     def _forget_meter(self, prefix: str) -> None:
         """Drop a meter's baseline and pending jump, so its next reading counts nothing."""
-        self._meters.pop(prefix, None)
+        _log_dropped_jump(prefix, self._meters.pop(prefix, None))
         getattr(self, "_monthly_data", {}).pop(f"{prefix}_last", None)
 
     def _load_ext(self, ext: Any) -> None:
@@ -674,6 +694,9 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             "threshold", ext.get("user_threshold"), UserThreshold.from_dict, None
         )
         self._moved_at = read("moved_at", ext.get("moved_at"), timestamp, None)
+        self._export_replaced_at = read(
+            "export_replaced_at", ext.get("export_replaced_at"), timestamp, None
+        )
 
         afa_url = ext.get("afa_url")
         if "afa_url" not in ext and self._tariff_overrides.get("source") == TARIFF_SOURCE_API:
@@ -711,18 +734,24 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                     self._user_threshold.to_dict() if self._user_threshold else None
                 ),
                 "moved_at": self._moved_at,
+                "export_replaced_at": self._export_replaced_at,
                 "afa_url": self._afa_url,
             },
         })
 
     async def _save_monthly_data(self, only_changes: bool = False) -> None:
         """Save all data to storage; with only_changes, not if the file has it already."""
-        # After an unload the file belongs to the next coordinator.
-        if self._stopped or not hasattr(self, "_monthly_data"):
-            return
+        async with self._save_lock:
+            # After an unload the file belongs to the next coordinator.
+            if self._stopped or not hasattr(self, "_monthly_data"):
+                return
+            if only_changes and self._storage_data() == self._saved_data:
+                return
+            await self._write_storage()
+
+    async def _write_storage(self) -> None:
+        """Write the file. The caller holds the save lock."""
         storage_data = self._storage_data()
-        if only_changes and storage_data == self._saved_data:
-            return
         await self._store.async_save(storage_data)
         self._saved_data = storage_data
         _LOGGER.debug("Saved data to storage: monthly + daily + %d holidays + %d historical months",
@@ -1858,12 +1887,17 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                     delattr(self, name)
             raise
 
-    def _take_readings(self, now: datetime) -> None:
-        """Read each meter, and add its new energy to the days and cycles it was used in."""
-        with self._all_or_nothing():
-            self._count_readings(now)
+    def _take_readings(self, now: datetime, only_moved: bool = False) -> None:
+        """Read each meter, and add its new energy to the days and cycles it was used in.
 
-    def _count_readings(self, now: datetime) -> None:
+        With only_moved, a meter keeps its state unless its baseline moves.
+        Otherwise the reading would be one of the checks, minutes apart, that
+        confirm a jump or a reset.
+        """
+        with self._all_or_nothing():
+            self._count_readings(now, only_moved)
+
+    def _count_readings(self, now: datetime, only_moved: bool) -> None:
         entities = self._meter_entities()
         for prefix in METERS:
             if prefix not in entities:
@@ -1889,10 +1923,13 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 # One without a unit is taken as kWh, as 4.5.0 did.
                 month = getattr(self, "_monthly_data", {})
                 meter = migrate(month, prefix, entity_id, unit or "kWh")
-            self._meters[prefix], spans = step(meter, reading, now)
+            after, spans = step(meter, reading, now)
+            if only_moved and after.last == meter.last:
+                continue
+            self._meters[prefix] = after
             shares[prefix] = self._share_out(spans)
             units[prefix] = unit
-            self._log_reading(prefix, meter, self._meters[prefix])
+            self._log_reading(prefix, meter, after)
 
         self._add_usage(now, shares)
 
@@ -2276,8 +2313,32 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 translation_key="threshold_unconfirmed",
             )
 
-    def stop(self) -> None:
-        """End the work of this coordinator when its entry is unloaded.
+    async def async_stop(self) -> None:
+        """Count and save up to now, then end the work of this coordinator.
+
+        The next one can have another meter, and never sees what the old meter
+        has reported since the last update. Waiting for the save lock also waits
+        for a save that is running. No error here stops the unload.
+        """
+        async with self._save_lock:
+            try:
+                # The next coordinator takes a reading at once, too.
+                self._take_readings(dt_util.now(), only_moved=True)
+            except Exception:
+                _LOGGER.exception("The last reading before the unload failed")
+            try:
+                # Always once, because Home Assistant only logs a failed write.
+                await self._write_storage()
+                # A service call can change something while the file is written.
+                while self._storage_data() != self._saved_data:
+                    await self._write_storage()
+            except Exception:
+                _LOGGER.exception("The last save before the unload failed")
+            # Nothing waits between the last comparison and this.
+            self._stop()
+
+    def _stop(self) -> None:
+        """Do nothing more, and remove the repair notices.
 
         An update or service call that still runs saves nothing more, because
         the next coordinator may already use the file. The repair notices go,
