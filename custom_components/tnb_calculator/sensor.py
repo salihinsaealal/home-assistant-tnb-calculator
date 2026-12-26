@@ -409,10 +409,10 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._silent: Dict[str, Optional[str]] = {}
         # When each meter last gave a reading, since the start
         self._read_at: Dict[str, datetime] = {}
-        # The meters without a reading since the start, that had one before it
+        # The silent meters that had a reading before the start, while that is so
+        # short ago that they may only be starting too. Stored, because the next
+        # start can come before that time is over.
         self._starting: set[str] = set()
-        # Whether the file says which meters were silent; 4.5.x does not
-        self._silence_stored = False
         # The cycle that closed last, which late energy can still change:
         # Cycle.to_dict() with "key" (its history entry), "nem_added" (its share
         # of the NEM balance), "nem_locked" (the user has set the balance since),
@@ -755,8 +755,14 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 self._meters[prefix] = meter
 
         stored_silence = read("silent meters", ext.get("silent"), silent, None)
-        self._silence_stored = stored_silence is not None
         self._silent = stored_silence or {}
+        if "starting" not in ext:
+            # 5.0.1 also stored when a meter last moved, which is not its last reading.
+            self._silent = dict.fromkeys(self._silent)
+        self._starting = {
+            prefix for prefix in read("starting meters", ext.get("starting"), list, [])
+            if prefix in METERS and prefix in self._silent
+        }
 
         self._closed = read("closed cycle", ext.get("closed"), closed_cycle, None)
         # Merged, or old stored rates would hide newer built-in ones.
@@ -913,6 +919,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                     prefix: meter.to_dict() for prefix, meter in self._meters.items()
                 },
                 "silent": self._silent,
+                "starting": sorted(self._starting),
                 "closed": self._closed,
                 # Not stored until TNB's rates were fetched, or a stored copy
                 # would hide the newer built-in rates of a later release.
@@ -2321,7 +2328,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             unit = source.attributes.get(ATTR_UNIT_OF_MEASUREMENT) if source else None
             reading = to_kwh(source.state, unit) if source else None
             if reading is None:
-                self._note_silence(prefix, before)
+                self._note_silence(prefix, before, now)
                 continue
             self._forget_silence(prefix)
             self._read_at[prefix] = now
@@ -2347,9 +2354,17 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             # 4.5.0 splits the next energy of the day from here.
             self._daily_data["last_update_ts"] = now.isoformat()
 
-    def _note_silence(self, prefix: str, meters: Dict[str, MeterState]) -> None:
-        """Remember since when a meter gives no reading. `meters` are those before this check."""
+    def _note_silence(
+        self, prefix: str, meters: Dict[str, MeterState], now: datetime
+    ) -> None:
+        """Remember since when a meter gives no reading. `meters` are those before this check.
+
+        Only a reading of this run has a known time. The file has when a meter
+        last moved, but it can have given the same reading for days after that.
+        """
         if prefix in self._silent:
+            if now - self._integration_start_time >= SHORT_SILENCE:
+                self._starting.discard(prefix)
             return
         last = self._read_at.get(prefix)
         if last is None:  # none since the start
@@ -2358,10 +2373,6 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             meter = meters.get(prefix) or migrate(month, prefix, entity_id, "kWh")
             if meter.last is not None:
                 self._starting.add(prefix)
-                last = meter.moved_at
-                if self._silence_stored and prefix in meters:
-                    # Each move of a meter was saved, and this one was not silent then.
-                    last = max((m.moved_at for m in meters.values() if m.moved_at), default=None)
         self._silent[prefix] = dt_util.as_local(last).isoformat() if last else None
 
     def _meter_health(self, prefix: str) -> Dict[str, Any]:
