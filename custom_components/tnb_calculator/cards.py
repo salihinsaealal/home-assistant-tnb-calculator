@@ -1,0 +1,125 @@
+"""Serve the dashboard cards and register them as a Lovelace resource.
+
+A dashboard loads its resources before it builds the cards, so they are defined in time
+on every device. A script added with add_extra_js_url races the dashboard: on slower
+ones the card shows "Configuration error". It is only the fallback for YAML resources.
+"""
+import asyncio
+import hashlib
+import logging
+import secrets
+from pathlib import Path
+from typing import Any
+
+from homeassistant.components.http import StaticPathConfig
+from homeassistant.core import HomeAssistant
+
+from .const import DOMAIN
+
+try:
+    from homeassistant.components.frontend import add_extra_js_url
+except ImportError:  # A Home Assistant without the dashboard. The bills still count.
+    add_extra_js_url = None
+
+_LOGGER = logging.getLogger(__name__)
+
+FOLDER = Path(__file__).parent / "frontend"
+URL_PATH = f"/{DOMAIN}_cards"
+CARDS_FILE = f"{URL_PATH}/tnb-cards.js"
+
+DATA_URL = f"{DOMAIN}_cards_url"
+_INJECTED = f"{DOMAIN}_cards_injected"
+_WARNED = f"{DOMAIN}_cards_warned"
+_LOCK = f"{DOMAIN}_cards_lock"
+
+
+def _digest() -> str:
+    """Hash of the card files, so any change busts browser caches."""
+    digest = hashlib.sha256()
+    for path in sorted(FOLDER.rglob("*")):
+        if path.is_file():
+            digest.update(path.relative_to(FOLDER).as_posix().encode())
+            digest.update(path.read_bytes())
+    return digest.hexdigest()[:8]
+
+
+def _lovelace(hass: HomeAssistant) -> tuple[str | None, Any]:
+    """(resource mode, resource collection) across Home Assistant versions."""
+    data = hass.data.get("lovelace")
+    if data is None:
+        return None, None
+    if isinstance(data, dict):
+        return data.get("mode"), data.get("resources")
+    mode = getattr(data, "resource_mode", None) or getattr(data, "mode", None)
+    return mode, getattr(data, "resources", None)
+
+
+async def _ours(resources: Any) -> list[dict[str, Any]]:
+    """The resources that point at our folder, whatever their ?v=."""
+    if not getattr(resources, "loaded", True):
+        await resources.async_get_info()  # Load the store, or we'd add a duplicate.
+    return [
+        item for item in resources.async_items() or []
+        if str(item.get("url", "")).startswith(f"{URL_PATH}/")
+    ]
+
+
+def _warn(hass: HomeAssistant) -> None:
+    """Say once per start that the cards did not load."""
+    if not hass.data.get(_WARNED):
+        hass.data[_WARNED] = True
+        _LOGGER.warning("Could not load the TNB Calculator dashboard cards", exc_info=True)
+
+
+async def async_register_cards(hass: HomeAssistant) -> None:
+    """Serve frontend/ once, then make sure the dashboard resource exists and is current.
+
+    Never raises: the cards are not worth a failed setup.
+    """
+    async with hass.data.setdefault(_LOCK, asyncio.Lock()):
+        try:
+            url = hass.data.get(DATA_URL)
+            if url is None:
+                digest = await hass.async_add_executor_job(_digest)
+                await hass.http.async_register_static_paths(
+                    [StaticPathConfig(URL_PATH, str(FOLDER), cache_headers=False)]
+                )
+                # New at each start. While Home Assistant starts, the file is "not found", and a
+                # proxy such as Cloudflare can keep that answer for hours. tnb-cards.js gives
+                # the other files the same ending.
+                url = hass.data[DATA_URL] = f"{CARDS_FILE}?v={digest}-{secrets.token_hex(4)}"
+
+            mode, resources = _lovelace(hass)
+            if mode == "storage" and resources is not None:
+                try:
+                    ours = await _ours(resources)
+                    item = {"res_type": "module", "url": url}
+                    if not ours:
+                        await resources.async_create_item(item)
+                    else:
+                        if ours[0].get("url") != url:
+                            await resources.async_update_item(ours[0]["id"], item)
+                        for extra in ours[1:]:
+                            await resources.async_delete_item(extra["id"])
+                    return
+                except Exception:  # noqa: BLE001 - the script below still loads the cards
+                    _warn(hass)
+
+            if not hass.data.get(_INJECTED):
+                add_extra_js_url(hass, url)
+                hass.data[_INJECTED] = True
+        except Exception:  # noqa: BLE001 - never let the cards break setup
+            _warn(hass)
+
+
+async def async_unregister_cards(hass: HomeAssistant) -> None:
+    """Remove the dashboard resource (when the last entry is deleted)."""
+    async with hass.data.setdefault(_LOCK, asyncio.Lock()):
+        mode, resources = _lovelace(hass)
+        if mode != "storage" or resources is None:
+            return
+        try:
+            for item in await _ours(resources):
+                await resources.async_delete_item(item["id"])
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Could not remove the dashboard cards resource", exc_info=True)

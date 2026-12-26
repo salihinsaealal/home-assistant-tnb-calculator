@@ -14,6 +14,7 @@ from homeassistant.helpers.typing import ConfigType
 import voluptuous as vol
 
 from . import websocket
+from .cards import async_register_cards, async_unregister_cards
 from .const import (
     CONF_IMPORT_ENTITY,
     CONF_REPLACED_EXPORT,
@@ -120,12 +121,15 @@ SERVICE_CALIBRATE_MONTHLY_COST_SCHEMA = vol.Schema({
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Set up what all entries share."""
     websocket.async_register(hass)
+    await async_register_cards(hass)
     return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up TNB Calculator from a config entry."""
     _LOGGER.info("Setting up TNB Calculator integration")
+    # Deleting the last entry removes the cards, and adding one must restore them.
+    await async_register_cards(hass)
 
     try:
         # Merge data and options. Options win; None in the options means cleared.
@@ -551,8 +555,15 @@ async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Remove the notice that an unload leaves behind when the user dismissed it."""
+    """Remove what an entry leaves behind: a dismissed notice, and with the last
+    entry the cards resource.
+    """
     ir.async_delete_issue(hass, DOMAIN, threshold_issue_id(entry.entry_id))
+    if all(
+        other.entry_id == entry.entry_id
+        for other in hass.config_entries.async_entries(DOMAIN)
+    ):
+        await async_unregister_cards(hass)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
