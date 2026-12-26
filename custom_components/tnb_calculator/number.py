@@ -12,6 +12,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DEFAULT_NAME, DOMAIN
+from .entity import KeepsName, device_info, entity_id
 from .rates import MAX_THRESHOLD_KWH
 
 
@@ -25,7 +26,7 @@ async def async_setup_entry(
     async_add_entities([TNBAfaThresholdNumber(coordinator, config_entry)])
 
 
-class TNBAfaThresholdNumber(CoordinatorEntity, NumberEntity):
+class TNBAfaThresholdNumber(KeepsName, CoordinatorEntity, NumberEntity):
     """The usage up to which AFA, the retail charge and service tax do not apply."""
 
     _attr_icon = "mdi:transmission-tower"
@@ -41,13 +42,8 @@ class TNBAfaThresholdNumber(CoordinatorEntity, NumberEntity):
         super().__init__(coordinator)
         self._attr_name = f"{DEFAULT_NAME} AFA Threshold"
         self._attr_unique_id = f"{config_entry.entry_id}_afa_threshold"
-        # Home Assistant would otherwise put the entry's title in front when this
-        # entity registers before the device has its name.
-        self.entity_id = "number.tnb_calculator_afa_threshold"
-        self._attr_device_info = {
-            "identifiers": {(DOMAIN, config_entry.entry_id)},
-            "name": DEFAULT_NAME,
-        }
+        self.entity_id = entity_id("number", self._attr_name)
+        self._attr_device_info = device_info(config_entry.entry_id, "afa_threshold")
 
     @property
     def native_value(self) -> float:

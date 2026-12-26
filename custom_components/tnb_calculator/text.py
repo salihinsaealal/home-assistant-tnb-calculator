@@ -14,6 +14,7 @@ from .const import (
     DOMAIN,
     AFA_AUTO_FETCH_API_URL,
 )
+from .entity import KeepsName, device_info, entity_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -38,7 +39,7 @@ async def async_setup_entry(
     ])
 
 
-class TNBAFAApiUrlText(CoordinatorEntity, TextEntity):
+class TNBAFAApiUrlText(KeepsName, CoordinatorEntity, TextEntity):
     """Text entity to configure AFA API URL for fetch_afa_rate service.
     
     This URL is used by:
@@ -64,9 +65,8 @@ class TNBAFAApiUrlText(CoordinatorEntity, TextEntity):
         self._config_entry = config_entry
         self._attr_name = f"{DEFAULT_NAME} AFA API URL"
         self._attr_unique_id = f"{config_entry.entry_id}_afa_api_url"
-        self._attr_device_info = {
-            "identifiers": {(DOMAIN, config_entry.entry_id)},
-        }
+        self._attr_device_info = device_info(config_entry.entry_id, "afa_api_url")
+        self.entity_id = entity_id("text", self._attr_name)
 
     @property
     def native_value(self) -> str:

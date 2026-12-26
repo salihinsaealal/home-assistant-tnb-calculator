@@ -18,6 +18,7 @@ from .const import (
     AUTO_FETCH_API_URL,
 )
 from .rates import afa_for
+from .entity import KeepsName, device_info, entity_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -42,7 +43,7 @@ async def async_setup_entry(
     ])
 
 
-class TNBAutoFetchSwitch(CoordinatorEntity, SwitchEntity):
+class TNBAutoFetchSwitch(KeepsName, CoordinatorEntity, SwitchEntity):
     """Switch entity to toggle auto-fetch tariffs from API (Experimental).
     
     When ON: Fetches all tariff rates from the external API and uses them.
@@ -66,9 +67,8 @@ class TNBAutoFetchSwitch(CoordinatorEntity, SwitchEntity):
         self._config_entry = config_entry
         self._attr_name = f"{DEFAULT_NAME} Auto Fetch Tariffs (Experimental)"
         self._attr_unique_id = f"{config_entry.entry_id}_auto_fetch_tariffs"
-        self._attr_device_info = {
-            "identifiers": {(DOMAIN, config_entry.entry_id)},
-        }
+        self._attr_device_info = device_info(config_entry.entry_id, "auto_fetch_tariffs")
+        self.entity_id = entity_id("switch", self._attr_name)
 
     @property
     def is_on(self) -> bool:

@@ -24,7 +24,6 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import (
     config_validation as cv,
-    device_registry as dr,
     issue_registry as ir,
 )
 from homeassistant.helpers.entity import EntityCategory
@@ -73,6 +72,7 @@ from .const import (
     TNB_RATES_URL,
 )
 from .cycle import Cycle, configured_day, from_450, new_cycle, next_cycle, with_day
+from .entity import KeepsName, device_info, entity_id, solar_wanted
 from .rates import (
     BUILT_IN,
     MAX_THRESHOLD_KWH,
@@ -263,17 +263,6 @@ async def async_setup_entry(
     """Set up the TNB Calculator sensors."""
     coordinator: TNBDataCoordinator = hass.data[DOMAIN][config_entry.entry_id]["coordinator"]
 
-    # Create device registry entry
-    device_registry = dr.async_get(hass)
-    device = device_registry.async_get_or_create(
-        config_entry_id=config_entry.entry_id,
-        identifiers={(DOMAIN, config_entry.entry_id)},
-        name=DEFAULT_NAME,
-        manufacturer="Cikgu Saleh",
-        model="TNB Calculator",
-        sw_version="4.5.1",
-    )
-
     sensors = [
         TNBSensor(
             coordinator,
@@ -284,23 +273,21 @@ async def async_setup_entry(
             sensor_config.get("state_class"),
             sensor_config.get("entity_category"),
             config_entry.entry_id,
-            device.id,
         )
         for sensor_type, sensor_config in coordinator.sensor_definitions.items()
+        if solar_wanted(hass, config_entry, sensor_type)
     ]
     
     # Add billing start day helper entities
     billing_day_number = TNBBillingStartDayNumber(
         coordinator,
         config_entry,
-        device.id,
     )
     sensors.append(billing_day_number)
 
     billing_day_status = TNBBillingStartDayStatusSensor(
         coordinator,
         config_entry,
-        device.id,
     )
     sensors.append(billing_day_status)
 
@@ -3608,7 +3595,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         }
 
 
-class TNBSensor(CoordinatorEntity, RestoreEntity, SensorEntity):
+class TNBSensor(KeepsName, CoordinatorEntity, RestoreEntity, SensorEntity):
     """TNB Calculator sensor entity."""
 
     def __init__(
@@ -3621,24 +3608,18 @@ class TNBSensor(CoordinatorEntity, RestoreEntity, SensorEntity):
         state_class: Optional[str],
         entity_category: Optional[str],
         entry_id: str,
-        device_id: str,
     ) -> None:
         """Initialize the sensor."""
         super().__init__(coordinator)
         self._sensor_type = sensor_type
         self._attr_name = f"{DEFAULT_NAME} {name}"
         self._attr_unique_id = f"{entry_id}_{sensor_type}"
+        self.entity_id = entity_id("sensor", self._attr_name)
         self._attr_unit_of_measurement = unit
         self._attr_device_class = device_class
         self._attr_state_class = state_class
         self._attr_entity_category = entity_category
-        self._attr_device_info = {
-            "identifiers": {(DOMAIN, entry_id)},
-            "name": DEFAULT_NAME,
-            "manufacturer": "Cikgu Saleh",
-            "model": "TNB Calculator",
-            "sw_version": "4.5.1",
-        }
+        self._attr_device_info = device_info(entry_id, sensor_type)
 
     @property
     def native_unit_of_measurement(self) -> Optional[str]:
@@ -3858,7 +3839,7 @@ class TNBSensor(CoordinatorEntity, RestoreEntity, SensorEntity):
             self._attr_state = state.state
 
 
-class TNBBillingStartDayNumber(CoordinatorEntity, SensorEntity):
+class TNBBillingStartDayNumber(KeepsName, CoordinatorEntity, SensorEntity):
     """Shows the billing start day, which is changed in Configure.
 
     It was a number entity registered as a sensor, so Home Assistant could never
@@ -3872,16 +3853,14 @@ class TNBBillingStartDayNumber(CoordinatorEntity, SensorEntity):
         self,
         coordinator: TNBDataCoordinator,
         config_entry: ConfigEntry,
-        device_id: str,
     ) -> None:
         """Initialize the sensor."""
         super().__init__(coordinator)
         self._config_entry = config_entry
         self._attr_name = f"{DEFAULT_NAME} Billing Start Day"
         self._attr_unique_id = f"{config_entry.entry_id}_billing_start_day"
-        self._attr_device_info = {
-            "identifiers": {(DOMAIN, config_entry.entry_id)},
-        }
+        self._attr_device_info = device_info(config_entry.entry_id, "billing_start_day")
+        self.entity_id = entity_id("sensor", self._attr_name)
     
     @property
     def native_value(self) -> int:
@@ -3908,7 +3887,7 @@ class TNBBillingStartDayNumber(CoordinatorEntity, SensorEntity):
         return attrs
 
 
-class TNBBillingStartDayStatusSensor(CoordinatorEntity, SensorEntity):
+class TNBBillingStartDayStatusSensor(KeepsName, CoordinatorEntity, SensorEntity):
     """Sensor entity showing billing start day with pending change info."""
 
     _attr_icon = "mdi:calendar-start"
@@ -3917,16 +3896,13 @@ class TNBBillingStartDayStatusSensor(CoordinatorEntity, SensorEntity):
         self,
         coordinator: TNBDataCoordinator,
         config_entry: ConfigEntry,
-        device_id: str,
     ) -> None:
         super().__init__(coordinator)
         self._config_entry = config_entry
         self._attr_name = f"{DEFAULT_NAME} Billing Start Day Status"
         self._attr_unique_id = f"{config_entry.entry_id}_billing_start_day_status"
-        self._attr_device_info = {
-            "identifiers": {(DOMAIN, config_entry.entry_id)},
-        }
-        self._device_id = device_id
+        self._attr_device_info = device_info(config_entry.entry_id, "billing_start_day_status")
+        self.entity_id = entity_id("sensor", self._attr_name)
 
     @property
     def native_value(self) -> Optional[str]:

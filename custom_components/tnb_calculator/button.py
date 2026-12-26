@@ -10,6 +10,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DEFAULT_NAME, DOMAIN
+from .entity import KeepsName, device_info, entity_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -32,7 +33,7 @@ async def async_setup_entry(
     ])
 
 
-class TNBAcceptSpikeButton(CoordinatorEntity, ButtonEntity):
+class TNBAcceptSpikeButton(KeepsName, CoordinatorEntity, ButtonEntity):
     """Button that ignores every impossible jump that waits for an answer."""
 
     _attr_icon = "mdi:lightning-bolt-circle"
@@ -44,9 +45,8 @@ class TNBAcceptSpikeButton(CoordinatorEntity, ButtonEntity):
         self._config_entry = config_entry
         self._attr_name = f"{DEFAULT_NAME} Accept Spike Reading"
         self._attr_unique_id = f"{config_entry.entry_id}_accept_spike_reading"
-        self._attr_device_info = {
-            "identifiers": {(DOMAIN, config_entry.entry_id)},
-        }
+        self._attr_device_info = device_info(config_entry.entry_id, "accept_spike_reading")
+        self.entity_id = entity_id("button", self._attr_name)
 
     @property
     def available(self) -> bool:

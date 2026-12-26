@@ -19,6 +19,7 @@ from .const import (
     DOMAIN,
     WEBHOOK_ID,
 )
+from .entity import GROUP_OF, create_devices, solar_wanted
 from .sensor import TNBDataCoordinator, threshold_issue_id
 
 _LOGGER = logging.getLogger(__name__)
@@ -148,6 +149,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             "coordinator": coordinator,
             "config": config,
         }
+
+        # Before the platforms, so that each entity finds its device
+        create_devices(hass, entry, {
+            GROUP_OF[key]
+            for key in coordinator.sensor_definitions
+            if solar_wanted(hass, entry, key)
+        })
 
         # Set up platforms
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
