@@ -1,9 +1,10 @@
 {
   "domain": "tnb_calculator",
   "name": "TNB Calculator",
+  "after_dependencies": ["frontend", "lovelace"],
   "codeowners": ["@salihinsaealal"],
   "config_flow": true,
-  "dependencies": [],
+  "dependencies": ["http", "webhook", "websocket_api"],
   "documentation": "https://github.com/salihinsaealal/home-assistant-tnb-calculator",
   "integration_type": "device",
   "iot_class": "cloud_polling",

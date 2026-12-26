@@ -494,3 +494,24 @@ def threshold_for(
         applies_from,
         automatic,
     )
+
+
+def last_day_of_threshold(
+    day: date, published: Published, user: UserThreshold | None
+) -> date | None:
+    """Return the last day before the threshold changes, or None if none is known."""
+    value = threshold_for(day, published, user).value
+    last_days = set()
+    for period in (BUILT_IN.protection, *published.past, published.protection):
+        if period.start > day:
+            last_days.add(period.start - timedelta(days=1))
+        if day <= period.end < date.max:
+            last_days.add(period.end)
+    return next(
+        (
+            last
+            for last in sorted(last_days)
+            if threshold_for(last + timedelta(days=1), published, user).value != value
+        ),
+        None,
+    )

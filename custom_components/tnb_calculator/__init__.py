@@ -10,8 +10,10 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.components.webhook import async_register, async_unregister
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv, issue_registry as ir
+from homeassistant.helpers.typing import ConfigType
 import voluptuous as vol
 
+from . import websocket
 from .const import (
     CONF_IMPORT_ENTITY,
     CONF_REPLACED_EXPORT,
@@ -31,6 +33,8 @@ PLATFORMS: list[Platform] = [
     Platform.BUTTON,
     Platform.NUMBER,
 ]
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 # Service schemas
 SERVICE_COMPARE_BILL_SCHEMA = vol.Schema({
@@ -111,6 +115,12 @@ SERVICE_CALIBRATE_MONTHLY_COST_SCHEMA = vol.Schema({
     vol.Optional("month"): vol.All(vol.Coerce(int), vol.Range(min=1, max=12)),
     vol.Optional("year"): vol.All(vol.Coerce(int), vol.Range(min=2020, max=2030)),
 })
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Set up what all entries share."""
+    websocket.async_register(hass)
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

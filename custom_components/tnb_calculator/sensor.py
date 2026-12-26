@@ -52,6 +52,7 @@ from .const import (
     CONF_IMPORT_ENTITY,
     CONF_REPLACED_EXPORT,
     CONF_REPLACED_IMPORT,
+    CONF_SOLAR_POWER,
     CONF_YEAR,
     CONF_BILLING_START_DAY,
     DEFAULT_NAME,
@@ -84,6 +85,7 @@ from .rates import (
     UserAfa,
     UserThreshold,
     afa_for,
+    last_day_of_threshold,
     merge,
     parse_complete,
     parse_rates_js,
@@ -106,6 +108,8 @@ _LOGGER = logging.getLogger(__name__)
 PEAK_DAYS = {0, 1, 2, 3, 4}  # Monday to Friday
 PEAK_START = time(14, 0)  # 2PM
 PEAK_END = time(22, 0)    # 10PM
+NEAR_LIMIT_KWH = 50  # the High Usage Alert starts this far below the threshold
+NEW_YEARS_DAY = "New Year's Day"
 
 # Storage constants
 STORAGE_VERSION = 1
@@ -415,6 +419,10 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         # tell: it is the URL that was named last, also by saving a link.
         self._afa_url: Optional[str] = None
 
+        # The names of the dates in the holiday cache, by ISO date. A file from
+        # 4.5.x has none until the next daily fetch.
+        self._holiday_names: Dict[str, str] = {}
+
         self._saved_data: Optional[Dict[str, Any]] = None  # what the file holds
         self._save_lock = asyncio.Lock()  # held while the file is written
         self._stopped = False  # the entry was unloaded
@@ -652,6 +660,9 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 raise ValueError(f"expected text, got {type(data).__name__}")
             return data
 
+        def names(data: Any) -> Dict[str, str]:
+            return {day: text(name) for day, name in mapping(data).items()}
+
         def afa_rate(data: Any) -> float:
             if not _is_number(data) or not -1 <= data <= 1:
                 raise ValueError("not a rate")
@@ -730,6 +741,11 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         self._moved_at = read("moved_at", ext.get("moved_at"), timestamp, None)
         self._export_replaced_at = read(
             "export_replaced_at", ext.get("export_replaced_at"), timestamp, None
+        )
+
+        self._holiday_names = self._recent_holidays(
+            read("holiday names", ext.get("holiday_names"), names, {}),
+            dt_util.now().year,
         )
 
         afa_url = ext.get("afa_url")
@@ -871,6 +887,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                 "moved_at": self._moved_at,
                 "export_replaced_at": self._export_replaced_at,
                 "afa_url": afa_url,
+                "holiday_names": self._holiday_names,
             },
         })
 
@@ -901,6 +918,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
 
         # Reset caches and counters
         self._holiday_cache = {}
+        self._holiday_names = {}
         self._holiday_data_loaded = True
         self._last_holiday_fetch = None
         self._historical_months = {}
@@ -1190,9 +1208,10 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             result["peak_period"] = "on" if self._is_peak_period(now, is_holiday) else "off"
             result["holiday_today"] = "on" if is_holiday else "off"
             
-            # High usage alert: from 50 kWh below the threshold
             threshold = self.current_threshold().value
-            result["high_usage_alert"] = "on" if monthly_import >= threshold - 50 else "off"
+            result["high_usage_alert"] = (
+                "on" if monthly_import >= threshold - NEAR_LIMIT_KWH else "off"
+            )
             
             # Tier status (energy costs more above tier_kwh, normally 1500)
             tier_kwh = self._rates().tier_kwh
@@ -1246,6 +1265,110 @@ class TNBDataCoordinator(DataUpdateCoordinator):
 
         except Exception as ex:
             raise UpdateFailed(f"Error updating TNB data: {ex}") from ex
+
+    def card_data(self) -> Dict[str, Any]:
+        """Return what the dashboard cards cannot learn from entity states.
+
+        Everything is as of the last update, so that it agrees with the sensors.
+        It changes nothing. Any signed-in user can read it: no API key, and
+        nothing about the AFA link. Call it only when there is data.
+        """
+        updated = self._last_successful_update
+        cycle, month = self._cycle, self._monthly_data
+        # At midnight the cycle can be over before the next update closes it.
+        day = min(max(updated.date(), cycle.start), cycle.end)
+        usage = self._round_usage(month["import_total"])
+        exported = month["export_total"]
+        has_export = bool(self._export_entity)
+
+        if self._tou_enabled:
+            billed = self._round_usage(month["import_peak"] + month["import_offpeak"])
+            peak_kwh = month["import_peak"]
+        else:
+            billed, peak_kwh = usage, None
+        bill, rates, _ = self._calculate_costs(
+            billed, exported, peak_kwh, cycle, day, None
+        )
+
+        tier = 1 if billed > rates.tier_kwh else 0
+        is_peak, free_day, holiday = False, None, None
+        peak_rate, offpeak_rate, rate_now = None, None, rates.general[tier]
+        if self._tou_enabled:
+            is_holiday = self._is_holiday_date(updated.date())
+            is_peak = self._is_peak_period(updated, is_holiday)
+            if is_holiday:
+                free_day, holiday = "holiday", self._holiday_name(updated.date())
+            elif updated.weekday() not in PEAK_DAYS:
+                free_day = "weekend"
+            peak_rate, offpeak_rate = rates.tou_peak[tier], rates.tou_offpeak[tier]
+            rate_now = peak_rate if is_peak else offpeak_rate
+
+        limit = threshold_for(day, self._published, self._user_threshold)
+        until = last_day_of_threshold(day, self._published, self._user_threshold)
+        over = usage > limit.value
+        nem_balance = bill.nem_excess_kwh + self._nem_credit_balance_kwh
+        return {
+            "updated": updated.isoformat(),
+            "tou": self._tou_enabled,
+            "export": has_export,
+            "solar": has_export or bool(self.config.get(CONF_SOLAR_POWER)),
+            "usage": usage,
+            "cycle": {"start": cycle.start.isoformat(), "end": cycle.end.isoformat()},
+            "limit": {
+                "value": limit.value,
+                "until": until.isoformat() if until else None,
+                "confirmed": limit.confirmed,
+                "source": limit.source,
+            },
+            "over": over,
+            "near": not over and usage >= limit.value - NEAR_LIMIT_KWH,
+            "extra": self._round_currency(bill.afa + bill.retail + bill.service_tax),
+            "bill": {
+                "energy": self._round_currency(bill.peak + bill.offpeak),
+                "capacity_network": self._round_currency(bill.capacity + bill.network),
+                "incentive": bill.ict,
+                "solar_credit": bill.nem_applied,
+                "kwtbb": bill.kwtbb,
+                "afa": bill.afa,
+                "retail": bill.retail,
+                "service_tax": bill.service_tax,
+                "total": bill.total,
+            },
+            "afa": self.afa_details(day),
+            "rates": {"now": rate_now, "peak": peak_rate, "offpeak": offpeak_rate},
+            "peak_now": is_peak,
+            "free_day": free_day,
+            "holiday": holiday,
+            "nem": {
+                "balance": round(nem_balance, 4),
+                "exported": self._round_energy(exported),
+            } if has_export else None,
+            "history": self._card_history(),
+        }
+
+    def _card_history(self) -> List[Dict[str, Any]]:
+        """Return the past bills, newest first. What an entry lacks is None.
+
+        Entries that 4.5.0 made have no dates.
+        """
+        def number(entry: Dict[str, Any], key: str, digits: int) -> Optional[float]:
+            value = entry.get(key)
+            return round(value, digits) if _is_number(value) else None
+
+        history = sorted(self._historical_months.items(), reverse=True)
+        return [
+            {
+                "key": key,
+                "start": entry.get("start"),
+                "end": entry.get("end"),
+                "kwh": number(entry, "total_kwh", 3),
+                "export_kwh": number(entry, "export_kwh", 3),
+                "cost": number(entry, "total_cost", 2),
+                "actual_cost": number(entry, "actual_cost", 2),
+            }
+            for key, entry in history
+            if isinstance(entry, dict)
+        ][:HISTORY_MONTHS]
 
     def _add_validation_error(self, source: str, message: str) -> None:
         """Record a validation error for diagnostics and logging."""
@@ -2661,14 +2784,14 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         """Return where the AFA rate in force comes from."""
         return self._afa_in_force()[1]
 
-    def afa_details(self) -> Dict[str, Any]:
-        """Return the AFA rate in force today, and what tells whether it is old."""
-        today = dt_util.now().date()
+    def afa_details(self, day: Optional[date] = None) -> Dict[str, Any]:
+        """Return the AFA rate of a day, normally today, and what tells whether it is old."""
+        day = day or dt_util.now().date()
         _, source, last_checked = self._afa_in_force()
         return {
-            "rate": self.rule_for(today).afa_rate,
+            "rate": self.rule_for(day).afa_rate,
             "source": source,
-            "tnb_rate": afa_for(today, self._published),
+            "tnb_rate": afa_for(day, self._published),
             "last_checked": last_checked,
         }
 
@@ -2932,8 +3055,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
             return "Error"
 
     @staticmethod
-    def _recent_holidays(cache: Dict[str, bool], year: int) -> Dict[str, bool]:
-        """Return the holidays of this year and the previous one.
+    def _recent_holidays(cache: Dict[str, Any], year: int) -> Dict[str, Any]:
+        """Return the holidays, or their names, of this year and the previous one.
 
         The previous year is needed to split usage from a gap over New Year.
         """
@@ -2986,6 +3109,13 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                         ).items()
                         if not day.startswith(year_prefix)
                     }
+                    self._holiday_names = {
+                        day: name
+                        for day, name in self._recent_holidays(
+                            self._holiday_names, timestamp.year
+                        ).items()
+                        if not day.startswith(year_prefix)
+                    }
                     
                     # Cache all holidays for the year
                     for holiday in holidays:
@@ -2999,6 +3129,8 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                             
                         if holiday_date:
                             self._holiday_cache[holiday_date] = True
+                            if holiday_name:
+                                self._holiday_names[holiday_date] = holiday["name"]
                     
                     # Add TNB-specific holidays that Calendarific misses
                     # New Year's Day is always a TNB holiday but not in Calendarific's "national" type
@@ -3006,6 +3138,7 @@ class TNBDataCoordinator(DataUpdateCoordinator):
                     if new_year_date not in self._holiday_cache:
                         self._holiday_cache[new_year_date] = True
                         _LOGGER.info("Added New Year's Day %s (TNB official holiday)", new_year_date)
+                    self._holiday_names[new_year_date] = NEW_YEARS_DAY
                     
                     self._last_holiday_fetch = now.isoformat()
                     self._holiday_fetch_failed_at = None
@@ -3034,6 +3167,12 @@ class TNBDataCoordinator(DataUpdateCoordinator):
         if (day.month, day.day) == (1, 1):
             return True
         return self._holiday_cache.get(day.isoformat(), False)
+
+    def _holiday_name(self, day: date) -> Optional[str]:
+        """Return the name of a holiday, or None if it is not known."""
+        if (day.month, day.day) == (1, 1):
+            return NEW_YEARS_DAY
+        return self._holiday_names.get(day.isoformat())
 
     def _calculate_costs(
         self,
