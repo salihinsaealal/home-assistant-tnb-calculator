@@ -149,14 +149,20 @@ class AfaLink:
 
     @classmethod
     def from_dict(cls, data: Any) -> AfaLink:
-        """Read the JSON form. Only "url" is required."""
-        url = _field(data, "url")
+        """Read the JSON form. Only "url" is required.
+
+        No error quotes the link: it can hold a password, and errors are logged.
+        """
+        url = data.get("url") if isinstance(data, dict) else None
         if not isinstance(url, str) or len(url) > MAX_URL:
-            raise ValueError(f"Not a link: {url!r:.50}")
-        parts = urlsplit(url)
-        parts.port  # ValueError if it is not a port
+            raise ValueError(f"Not a link of at most {MAX_URL} characters")
+        try:
+            parts = urlsplit(url)
+            parts.port  # ValueError if it is not a port
+        except ValueError:
+            raise ValueError("Not a link") from None
         if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise ValueError(f"Not a link: {url!r:.50}")
+            raise ValueError("Not a link")
         rate, fetched_at = data.get("rate"), data.get("fetched_at")
         if rate is not None:
             rate = _afa_rate(rate)
