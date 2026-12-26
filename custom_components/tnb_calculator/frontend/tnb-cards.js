@@ -1,13 +1,90 @@
 // TNB Calculator cards. Served and loaded by the integration; no build step, no libraries.
 // tnb-core.js holds the words and sums, tnb-scene.js the drawing. This file is the cards.
+//
+// Home Assistant shows "Configuration error" for a card that is not defined within 2 seconds. So this file
+// defines them all without waiting for anything, and they show a placeholder until the other two are there.
 
-// The other files get the same ?v= as this one, so a change never meets an old copy.
-const HERE = new URL(import.meta.url);
-const load = (name) => import(new URL(name + HERE.search, HERE).href);
-const [core, scene] = await Promise.all([load("./tnb-core.js"), load("./tnb-scene.js")]);
-
+const VERSION = "5.0.2"; // The same in all three files, see Files.
 const DOCS = "https://github.com/salihinsaealal/home-assistant-tnb-calculator";
 const EDITOR = "tnb-card-editor";
+
+// ---- the other two files ----
+
+let core = null, scene = null;
+const HERE = new URL(import.meta.url);
+const PAUSES = [1000, 2000, 5000, 10000, 30000]; // After each failed try. The last one goes on.
+const STALLED = 30000; // A try that says nothing for so long is not waited for.
+const LATE = 10000; // From here on the cards say that they are not loaded.
+const WAITING = new Set(); // Cards on the page without the files.
+
+/** Loads tnb-core.js and tnb-scene.js, side by side and for as long as it takes. */
+class Files {
+  words = ""; // Why there is no card yet, once that takes long.
+  #paused = new Set(); // The next try of each file that failed.
+  #wakes = ["visibilitychange", "online"];
+
+  /** Resolves to both. */
+  async start() {
+    for (const type of this.#wakes) (type === "online" ? window : document).addEventListener(type, this.again);
+    const late = setTimeout(() => this.#say(this.words || "This card could not be loaded yet. It is tried again by itself."), LATE);
+    const files = await Promise.all([this.#get("./tnb-core.js"), this.#get("./tnb-scene.js")]);
+    clearTimeout(late);
+    for (const type of this.#wakes) (type === "online" ? window : document).removeEventListener(type, this.again);
+    return files;
+  }
+
+  /** Do not wait for the next try: the page is looked at again, or the connection is back. */
+  again = () => {
+    if (!document.hidden) for (const next of [...this.#paused]) next();
+  };
+
+  #get(name) {
+    return new Promise((done) => {
+      let tries = 0, timer = null;
+      const next = () => {
+        clearTimeout(timer);
+        this.#paused.delete(next);
+        // The same ?v= as this file, so a change never meets an old copy. A browser remembers that an address
+        // failed, so each new try has its own.
+        const url = new URL(name + HERE.search, HERE), mine = ++tries;
+        if (mine > 1) url.searchParams.set("try", `${mine}-${Date.now()}`);
+        timer = setTimeout(next, STALLED);
+        import(url.href).then((file) => {
+          clearTimeout(timer);
+          this.#paused.delete(next);
+          if (file.VERSION === VERSION) done(file);
+          // Tried again after an update. The old cards cannot use the new file.
+          else this.#say("TNB Calculator was updated. Reload this page to see this card.");
+        }, () => {
+          if (mine !== tries) return; // A later try is under way.
+          clearTimeout(timer);
+          this.#paused.add(next);
+          timer = setTimeout(next, PAUSES[Math.min(mine, PAUSES.length) - 1]);
+        });
+      };
+      next();
+    });
+  }
+
+  #say(words) {
+    this.words = words;
+    for (const card of WAITING) draw(card);
+  }
+}
+
+const FILES = new Files();
+const BROKEN = new WeakSet(); // Cards that could not be drawn, which the log has already.
+
+/** One card that fails must not stop the others. */
+function draw(card) {
+  try {
+    card.render();
+  } catch (error) {
+    if (BROKEN.has(card)) return;
+    BROKEN.add(card);
+    console.error("TNB Calculator: a card could not be drawn.", error);
+  }
+}
 
 // ---- data: one feed for all cards on the page ----
 
@@ -30,7 +107,6 @@ export class Feed {
   #clock = null;
   #peeking = new Set(); // Cards off the page that wait for the request that is under way.
   #asked = 0;
-  #broken = new WeakSet(); // Cards that could not be drawn, which the log has already.
 
   /** A card on the page got a new hass. */
   see(hass, card) {
@@ -98,7 +174,7 @@ export class Feed {
     else if (this.cards.size) this.#plan();
     if (!this.#busy) this.#peeking.clear();
     this.#render();
-    for (const card of waiting) this.#draw(card);
+    for (const card of waiting) draw(card);
   }
 
   /** The states that change with each update. */
@@ -122,18 +198,12 @@ export class Feed {
   }
 
   #render() {
-    for (const card of this.cards) this.#draw(card);
+    for (const card of this.cards) draw(card);
   }
 
-  /** One card that fails must not stop the others. */
-  #draw(card) {
-    try {
-      card.render();
-    } catch (error) {
-      if (this.#broken.has(card)) return;
-      this.#broken.add(card);
-      console.error("TNB Calculator: a card could not be drawn.", error);
-    }
+  /** The last request got no answer. */
+  get failed() {
+    return this.#failed;
   }
 }
 
@@ -159,6 +229,8 @@ const CSS = `
   :host { display: block; }
   :host([hidden]) { display: none; }
   [hidden] { display: none !important; }
+  /* Beside a longer card in a grid, a card fills the height. Alone it has no height to fill. */
+  :host, .pad, .all { height: 100%; box-sizing: border-box; }
   ha-card {
     --radius: var(--ha-card-border-radius, 12px); --border: var(--ha-card-border-width, 1px);
     --gold: #8a5a00; --blue: #1f5fbf; --orange: #b23c17; --red: #b3151f; --amber: #8a5a00;
@@ -171,12 +243,20 @@ const CSS = `
     --track: #2a3037; --tank: #2a3037;
   }
   h2, p, dl, dt, dd { margin: 0; }
-  .pad { padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+  /* One margin inside all cards. With too few rows set for a card, it scrolls inside. */
+  .pad, .all { --side: 20px; overflow-y: auto; }
+  @container (max-width: 450px) { .pad, .all { --side: 16px; } }
+  .pad { padding: var(--side); display: flex; flex-direction: column; gap: 14px; }
+  .pad > * { flex: none; }
+  /* About as high as the card will be, so that nothing jumps when it comes. */
+  .wait { min-height: var(--narrow); }
+  @container (min-width: 600px) { .wait { min-height: var(--wide); } }
+  .blank { visibility: hidden; }
   .row { display: flex; justify-content: space-between; align-items: baseline; gap: 2px 12px; }
   .top { flex-wrap: wrap; }
   .top h2 { font-size: 16px; font-weight: 600; }
   .sub, .old, .who { color: var(--secondary-text-color); }
-  .fade { display: flex; flex-direction: column; gap: 14px; }
+  .pad > .fade { flex: 1 0 auto; display: flex; flex-direction: column; gap: 14px; }
   .stale .fade, .silent .fade { opacity: .7; filter: saturate(.35); }
   /* On top of the card's own border, so the line is 2 px whatever the theme. */
   .edge {
@@ -185,6 +265,10 @@ const CSS = `
   }
   .over > .edge { display: block; border-color: #ff2d2d; }
   .near > .edge { display: block; border-color: #f2b84b; }
+  button { box-sizing: border-box; min-height: 44px; font: inherit; color: inherit; background: none; border: 1px solid var(--secondary-text-color); cursor: pointer; }
+  .pill { align-self: flex-start; padding: 0 16px; border-radius: 22px; font-weight: 600; white-space: nowrap; }
+  button[aria-disabled="true"] { opacity: .5; cursor: default; }
+  button:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
   .paused * { animation-play-state: paused !important; }
   .still * { animation: none !important; transition: none !important; }
   @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
@@ -212,6 +296,7 @@ export class TnbCard extends HTMLElement {
   static minColumns = 9; // Of 12, for the sections view. On a phone that is about 230 to 280 px.
   static meters = []; // Those that its numbers come from. Without a reading the card says so and fades.
   static hiddenWords = ""; // Said in the dashboard editor by a card that shows() hides.
+  static tall = ["300px", "300px"]; // About its height when it is narrow and when it is wide.
 
   static get markup() {
     return `<div class="pad"><div class="row top"><h2>${this.title}</h2><span class="sub" data-t="side"></span></div>
@@ -237,7 +322,7 @@ export class TnbCard extends HTMLElement {
   #connected = false;
   #ratio = -1; // How much is on the screen; below 0 is nothing.
   #used = [];
-  #shown = null; // "card" or "words": the markup in place.
+  #shown = null; // "card", "words" or "wait": the markup in place.
   #zone = {};
   #observer = null;
   #onTab = () => this.#look();
@@ -276,6 +361,7 @@ export class TnbCard extends HTMLElement {
   }
 
   set hass(hass) {
+    if (!core && hass.connected !== false && this.#hass?.connected === false) FILES.again();
     this.#hass = hass;
     if (this.#connected) this.feed.see(hass, this);
     else if (this.hidden) this.feed.peek(hass, this);
@@ -316,6 +402,7 @@ export class TnbCard extends HTMLElement {
     } else this.#ratio = 1;
     document.addEventListener("visibilitychange", this.#onTab);
     if (this.#hass) this.feed.see(this.#hass, this);
+    if (!core) WAITING.add(this);
     this.#look();
     this.render();
   }
@@ -327,6 +414,7 @@ export class TnbCard extends HTMLElement {
     this.#ratio = -1;
     document.removeEventListener("visibilitychange", this.#onTab);
     this.feed.leave(this);
+    WAITING.delete(this);
     this.#look();
   }
 
@@ -342,20 +430,29 @@ export class TnbCard extends HTMLElement {
 
   render() {
     const hass = this.#hass, config = this.#config;
-    if (!this.#active() || !hass || !config) return;
+    if (!this.#active() || !config) return;
     const now = new Date(), { entry, words } = choose(this.feed.entries, config);
+    // Without data a hidden card stays hidden: it would only come up for a moment in a reload.
+    const fits = entry ? this.shows(entry.data) : !this.hidden;
+    if (!core || !hass) {
+      this.#show(fits || this.#preview);
+      if (!this.hidden) this.#wait(FILES.words, entry, FILES.words !== "");
+      return;
+    }
     // Only these can change the card. Most changes in Home Assistant are of something else.
     const uses = [
-      this.feed.version, words, config, this.#preview, Boolean(hass.themes?.darkMode), hass.config.time_zone,
+      this.feed.version, this.feed.failed, words, config, this.#preview, Boolean(hass.themes?.darkMode), hass.connected, hass.config.time_zone,
       Math.floor(now / MINUTE), ...(entry ? this.live(entry).map((id) => hass.states[id]) : []),
     ];
     if (uses.length === this.#used.length && uses.every((use, i) => use === this.#used[i])) return;
     this.#used = uses;
 
-    // Without data a hidden card stays hidden: it would only come up for a moment in a reload.
-    const fits = entry ? this.shows(entry.data) : !this.hidden;
     this.#show(fits || this.#preview);
     if (this.hidden) return;
+    if (!this.feed.entries) {
+      this.#wait(words, entry, this.feed.failed);
+      return;
+    }
     if (words || !fits) {
       this.#build("words", '<div class="pad"><p class="sub" data-t="words"></p></div>');
       this.write("words", words ?? this.constructor.hiddenWords);
@@ -368,10 +465,20 @@ export class TnbCard extends HTMLElement {
     this.flag("paused", !this.visible);
   }
 
+  /** Before there is anything to show. `late`: it takes so long that a card which may hide has to say so too. */
+  #wait(words, entry, late) {
+    const { title, tall: [narrow, wide] } = this.constructor;
+    this.#build("wait", `<div class="pad wait" style="--narrow: ${narrow}; --wide: ${wide}"><div class="row top"><h2>${title}</h2></div><p class="sub" data-t="words"></p></div>`);
+    this.write("words", words);
+    this.flag("dark", this.#hass?.themes?.darkMode);
+    // Nobody knows yet whether this home has a use for it. It keeps its place, but does not come up to go away again.
+    this.flag("blank", this.shows !== TnbCard.prototype.shows && !entry && !this.#preview && !late);
+  }
+
   #build(kind, markup) {
     if (this.#shown === kind) return;
     this.#shown = kind;
-    const { css, title } = this.constructor;
+    const { title } = this.constructor, css = kind === "card" ? this.constructor.css : "";
     this.shadowRoot.innerHTML = `<style>${CSS}${css}</style><ha-card role="group" aria-label="${title}">${markup}<div class="edge"></div></ha-card>`;
     if (kind === "card") this.built();
   }
@@ -437,24 +544,27 @@ class HomeCard extends TnbCard {
   static title = "Home energy";
   static meters = ["import", "export"];
   static size = 10;
+  static tall = ["calc(min(360px, 96cqw) + 180px)", "calc(clamp(min(360px, 96cqw), 45cqw, 554px) + 86px)"];
   static minColumns = 12; // Below 280 px the words would cover the flag.
-  static css = `
+  // Only read for a card that is drawn, when the scene is there.
+  static get css() { return `
     ${scene.SCENE_CSS}
-    .house, .about, .stats { --side: 16px; }
+    .all { display: flex; flex-direction: column; border-radius: inherit; }
     .house {
+      flex: none;
       position: relative; overflow: hidden;
       border-radius: calc(var(--radius) - var(--border)) calc(var(--radius) - var(--border)) 0 0;
     }
     /* Not see-through: the white words over it must stay readable on a light card. */
     .stale .scene { filter: saturate(.2); }
     .words {
-      position: absolute; left: var(--side); right: 16px; top: 8px; color: #fff; font-size: 13px;
+      position: absolute; left: var(--side); right: var(--side); top: 8px; color: #fff; font-size: 13px;
       text-shadow: 0 1px 3px rgba(8,24,46,.9), 0 0 14px rgba(8,24,46,.75);
     }
     .words h2 { font-size: 20px; font-weight: 700; line-height: 1.1; }
     .words p { margin-top: 3px; }
     .label {
-      position: absolute; left: 12px; bottom: 12px; max-width: calc(100% - 24px); box-sizing: border-box; padding: 5px 10px;
+      position: absolute; left: var(--side); bottom: 12px; max-width: calc(100% - 2 * var(--side)); box-sizing: border-box; padding: 5px 10px;
       border-radius: 10px; color: #fff; background: #d0101d; border: 2px solid #fff; font-size: 12px; font-weight: 700; line-height: 1.3;
     }
     /* Smaller only where the flag would be behind the words. */
@@ -466,36 +576,43 @@ class HomeCard extends TnbCard {
     @container (min-width: 700px) {
       .words { top: clamp(12px, 1.7cqw, 20px); font-size: clamp(14px, 1.3cqw, 16px); }
       .words h2 { font-size: clamp(22px, 2.6cqw, 32px); }
-      .house, .about, .stats { --side: clamp(16px, 2cqw, 24px); }
-      .label { left: clamp(12px, 2cqw, 24px); bottom: clamp(12px, 1.7cqw, 20px); font-size: clamp(14px, 1.4cqw, 17px); }
+      .label { bottom: clamp(12px, 1.7cqw, 20px); font-size: clamp(14px, 1.4cqw, 17px); }
     }
     /* The live power goes on without the meter. Only what it counted is old. */
     .stale .stats, .silent .stats .count, .uncounted .scene [data-p="usage"], .uncounted .scene [data-p="limit"] { opacity: .7; filter: saturate(.35); }
     .about p { padding: 10px var(--side) 0; }
-    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(108px, 1fr)); gap: 12px; padding: 16px var(--side) 20px; }
+    .stats { flex: 1 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-content: center; padding: 16px var(--side); }
     .stats div { display: flex; flex-direction: column-reverse; justify-content: flex-end; }
     .stats dt { color: var(--secondary-text-color); }
     .stats dd { font-size: 22px; font-weight: 700; line-height: 1.3; }
+    /* In pairs, and an odd last one closes them like the total under a sum. */
+    @container (max-width: 599px) {
+      .stats div:last-child:nth-child(odd) {
+        grid-column: 1 / -1; flex-direction: row; justify-content: space-between; align-items: baseline;
+        padding-top: 10px; border-top: 1px solid var(--track);
+      }
+    }
+    @container (min-width: 600px) { .stats { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 1fr; padding-bottom: 20px; } }
     .gold { color: var(--gold); } .blue { color: var(--blue); } .orange { color: var(--orange); } .red { color: var(--red); }
     .glow {
       position: absolute; inset: calc(-1 * var(--border)); border-radius: var(--radius); pointer-events: none;
       box-shadow: inset 0 0 0 4px #ff2d2d, inset 0 0 70px rgba(255,30,40,.75);
     }
-  `;
+  `; }
 
   static get markup() {
-    return `<div class="house">${scene.sceneMarkup()}
+    return `<div class="all"><div class="house">${scene.sceneMarkup()}
       <div class="words"><h2 data-t="title"></h2><p data-t="line"></p></div>
       <div class="label" data-t="label" hidden></div></div>
-      <div class="about"><p class="who" data-t="who" hidden></p><p class="old" data-t="old" hidden></p><p class="old" data-t="silent" hidden></p></div><dl class="stats"></dl><div class="glow" aria-hidden="true"></div>`;
+      <div class="about"><p class="who" data-t="who" hidden></p><p class="old" data-t="old" hidden></p><p class="old" data-t="silent" hidden></p></div><dl class="stats"></dl></div><div class="glow" aria-hidden="true"></div>`;
   }
 
-  #breath = new core.Breath();
+  #breath = null;
   #over = false;
   #timer = null;
 
   connectedCallback() {
-    this.#breath.load();
+    this.#breath?.load();
     super.connectedCallback();
   }
 
@@ -546,6 +663,7 @@ class HomeCard extends TnbCard {
   }
 
   looked() {
+    this.#breath ??= new core.Breath();
     if (!this.#breath.over(this.#over, this.seen)) return;
     this.#stop();
     this.flag("breathing", true);
@@ -562,6 +680,7 @@ class HomeCard extends TnbCard {
 
 class AfaCard extends TnbCard {
   static title = "AFA limit";
+  static tall = ["410px", "390px"];
   static meters = ["import"];
   static size = 8;
   static content = `
@@ -570,7 +689,11 @@ class AfaCard extends TnbCard {
       <div class="mark" data-t="mark"></div><div class="usage"><b data-t="usage"></b><span data-t="since"></span></div></div>
     <div><p class="state" data-t="state"></p><p class="sub" data-t="line"></p></div>`;
   static css = `
-    .tank { position: relative; height: 250px; border-radius: 14px; background: var(--tank); color: #fff; overflow: hidden; --fill: #2f6fd0; }
+    /* It takes the height that the text leaves. With few rows it gets lower, down to what its words need. */
+    .pad > .fade { flex: 1 1 auto; min-height: 220px; }
+    .fade > * { flex: none; }
+    .fade > .tank { flex: 1 1 250px; min-height: 130px; }
+    .tank { position: relative; border-radius: 14px; background: var(--tank); color: #fff; overflow: hidden; --fill: #2f6fd0; }
     .near .tank { --fill: #8f5a08; }
     .over .tank { --fill: #cc0f1c; }
     .water { position: absolute; inset: auto 0 0; height: var(--level, 0%); background: var(--fill); transition: height .5s ease, background .4s; }
@@ -609,12 +732,15 @@ const LINE = `<div class="line"><div class="row"><dt></dt><dd></dd></div><div cl
 
 class BillCard extends TnbCard {
   static title = "Bill so far";
+  static tall = ["480px", "480px"];
   static meters = ["import", "export"];
   static size = 10;
   static content = `<p class="total" data-t="total"></p><dl class="lines"></dl><p class="sub" data-t="note"></p>`;
   static css = `
     .total { font-size: 34px; font-size: min(44px, 16cqw); font-weight: 700; line-height: 1; }
-    .lines { display: flex; flex-direction: column; gap: 9px; font-size: 15px; }
+    .lines { flex: 1 1 auto; display: flex; flex-direction: column; gap: 9px; font-size: 15px; }
+    /* Beside a longer card the lines share the room, up to a point. */
+    .line { flex: 1 1 auto; max-height: 52px; }
     .lines dd { font-weight: 600; white-space: nowrap; }
     .line { --bar: #5b8fe0; }
     .rebate { --bar: #8b96a3; }
@@ -642,6 +768,7 @@ class BillCard extends TnbCard {
 
 class RatesCard extends TnbCard {
   static title = "Today's rates";
+  static tall = ["140px", "146px"];
   static size = 3;
   static hiddenWords = "This card needs the Time of Use tariff. Without it, the card is hidden on the dashboard.";
   static content = `<div><div class="day" role="img"><div class="bands"><span class="band">Off-peak</span><span class="band middle" data-t="middle"></span></div>
@@ -697,6 +824,7 @@ const missing = (name, what) => `${what} the entity "${name}", which is turned o
 
 class AfaRateCard extends TnbCard {
   static title = "AFA rate";
+  static tall = ["260px", "180px"];
   static size = 6;
   // No inputmode: the number keyboard of an iPhone has no minus, which a rebate needs.
   static content = `
@@ -714,20 +842,27 @@ class AfaRateCard extends TnbCard {
     .rate b { font-size: 34px; font-weight: 700; line-height: 1.1; }
     form { display: flex; flex-direction: column; gap: 6px; }
     .act { display: flex; flex-wrap: wrap; gap: 8px; }
-    input, .pill {
-      box-sizing: border-box; min-height: 44px; font: inherit; color: inherit; background: none;
-      border: 1px solid var(--secondary-text-color);
-    }
     /* At 16 px an iPhone does not zoom in on it. */
-    input { flex: 1 1 110px; min-width: 0; max-width: 220px; padding: 0 12px; border-radius: 10px; font-size: 16px; }
+    input {
+      box-sizing: border-box; min-height: 44px; flex: 1 1 110px; min-width: 0; max-width: 220px; padding: 0 12px; border-radius: 10px;
+      font: inherit; font-size: 16px; color: inherit; background: none; border: 1px solid var(--secondary-text-color);
+    }
     input::placeholder { color: var(--secondary-text-color); opacity: .7; }
     input[aria-invalid="true"] { border-color: var(--red); }
-    .pill { align-self: flex-start; padding: 0 16px; border-radius: 22px; font-weight: 600; white-space: nowrap; cursor: pointer; }
-    .pill[aria-disabled="true"] { opacity: .5; cursor: default; }
-    input:focus-visible, .pill:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+    input:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
     .told { font-weight: 600; overflow-wrap: anywhere; outline: none; }
-    .told:empty { margin-top: -14px; }
+    .told:empty { position: absolute; }
     .told.bad { color: var(--red); }
+    /* The rate and what to do about it on the left, the form and its answer on the right. */
+    @container (min-width: 700px) {
+      .pad > .fade { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 32px; align-content: start; }
+      .fade > div { grid-area: 1 / 1; }
+      form { grid-area: 1 / 2 / span 2; }
+      [data-t="back"] { grid-area: 2 / 1; justify-self: start; }
+      [data-t="then"] { grid-area: 3 / 1; }
+      .told { grid-area: 3 / 2; }
+      [data-t="missing"] { grid-column: 1 / -1; }
+    }
   `;
 
   #typed = "";
@@ -865,29 +1000,54 @@ class AfaRateCard extends TnbCard {
 // ---- history ----
 
 const HOUR = 60 * MINUTE;
-const DAYS = 30;
+const LONGEST = 366; // Days in one request.
 
-/** The energy of each day from Home Assistant's statistics, asked for once an hour for all cards together. */
+/** Energy from Home Assistant's statistics, asked for once for all cards together. */
 export class DailyEnergy {
   #kept = new Map();
 
-  /** A promise of { day, import, export }, or of null when it did not work. `day` is the day it was asked. */
-  get(hass, { imports, exports }, zone) {
-    const ids = [imports, exports].filter(Boolean), key = ids.join(), kept = this.#kept.get(key);
-    if (kept && Date.now() - kept.at < HOUR) return kept.answer;
-    const answer = this.#ask(hass, ids).then((rows) => ({
-      day: core.dayOf(new Date(), zone),
-      import: core.dailyKwh(rows[imports], zone), export: exports ? core.dailyKwh(rows[exports], zone) : null,
-    })).catch(() => null);
-    this.#kept.set(key, { at: Date.now(), answer });
-    return answer;
+  /**
+   * A promise of the days `from` to `to`: { day, import, export }, or null when it did not work. `day` is the day it was asked.
+   * Days that were over by then do not change, and are not asked for again. `again`: nor is a failure kept.
+   */
+  days(hass, { imports, exports }, { from, to }, zone, again) {
+    const over = (at) => core.dayOf(new Date(at - HOUR), zone) > to; // The last hour of a day is written after it.
+    return this.#get(["day", imports, exports, from, to], over, again, async () => {
+      const day = core.dayOf(new Date(), zone), parts = [];
+      for (let start = from; start <= to; start = core.addDays(start, LONGEST)) {
+        const end = core.addDays(start, LONGEST - 1);
+        parts.push(this.#ask(hass, [imports, exports], "day", start, end < to ? end : to));
+      }
+      const rows = await Promise.all(parts), of = (id) => Object.assign({}, ...rows.map((part) => core.dailyKwh(part[id], zone)));
+      return { day, import: of(imports), export: exports ? of(exports) : null };
+    });
   }
 
-  async #ask(hass, ids) {
+  /** A promise of { month }, the 1st of the first month with statistics or null, or of null when it did not work. */
+  first(hass, { imports, exports }, zone, again) {
+    return this.#get(["month", imports, exports], (at, { month }) => month !== null, again, async () => {
+      const rows = await this.#ask(hass, [imports, exports], "month", "2000-01-01");
+      const months = [imports, exports].flatMap((id) => Object.keys(core.dailyKwh(rows[id], zone)));
+      return { month: months.sort()[0] ?? null };
+    });
+  }
+
+  /** What is kept, unless it is over an hour old. `lasts` tells of an answer whether it stays right for good. */
+  #get(parts, lasts, again, ask) {
+    const key = JSON.stringify(parts), kept = this.#kept.get(key);
+    const fresh = kept && (Date.now() - kept.at < HOUR || (kept.answer && lasts(kept.at, kept.answer)));
+    if (fresh && !(again && kept.answer === null)) return kept.promise;
+    const mine = { at: Date.now(), answer: undefined };
+    mine.promise = ask().catch(() => null).then((answer) => (mine.answer = answer));
+    this.#kept.set(key, mine);
+    return mine.promise;
+  }
+
+  #ask(hass, ids, period, start, end) {
     return hass.callWS({
-      // Home Assistant goes back to the start of that day.
-      type: "recorder/statistics_during_period", start_time: new Date(Date.now() - DAYS * 24 * HOUR).toISOString(),
-      statistic_ids: ids, period: "day", types: ["change"], units: { energy: "kWh" },
+      // Times without a zone are Home Assistant's own. The day of the end is included.
+      type: "recorder/statistics_during_period", start_time: `${start}T00:00:00`, ...(end && { end_time: `${end}T00:00:00` }),
+      statistic_ids: ids.filter(Boolean), period, types: ["change"], units: { energy: "kWh" },
     });
   }
 }
@@ -897,64 +1057,95 @@ const BILL = `<div class="bill"><div class="row"><dt></dt><dd class="used sub"><
   <svg class="line own" aria-hidden="true"><rect class="ours" height="8" rx="3"/></svg>
   <div class="row theirs"><dt class="sub">TNB's bill</dt><dd class="cost"></dd></div>
   <svg class="line theirs" aria-hidden="true"><rect class="tnb" height="8" rx="3"/></svg></div>`;
-const PLOT = 130; // Its height in px.
-const SLOT = 100 / DAYS;
+const FEW = 4, SOME = 6; // Bills shown at first, on a narrow and on a wide card.
 
 class HistoryCard extends TnbCard {
   static title = "History";
+  static tall = ["760px", "440px"];
   static meters = ["import", "export"];
   static size = 14;
   static content = `<div class="parts">
-    <section><p class="head" data-t="head" hidden></p><p class="sub" data-t="none" hidden></p><dl class="bills"></dl></section>
-    <section class="daily" hidden><p class="head">Last ${DAYS} days</p><p class="sub" data-t="why" hidden></p>
+    <section><p class="head" data-t="head" hidden></p><p class="sub" data-t="none" hidden></p><dl class="bills"></dl>
+      <button type="button" class="pill more" data-t="more" hidden></button></section>
+    <section class="daily"><div class="pick">
+        <div class="views" role="group" aria-label="Show the energy of"><button type="button" data-t="by-day">Day</button><button type="button" data-t="by-month">Month</button></div>
+        <div class="nav"><button type="button" data-t="back">‹</button><p role="status" data-t="shown"></p><button type="button" data-t="on">›</button></div></div>
+      <p class="sub why" data-t="why" hidden></p>
       <div class="chart" hidden>
         <p class="day" data-t="day"></p>
         <p class="keys"><span><i class="in"></i>From TNB <b data-t="in"></b></span> <span data-t="sent"><i class="out"></i>To TNB <b data-t="out"></b></span></p>
+        <p class="keys" data-t="money"><span data-t="bill"></span> <span data-t="theirs"></span></p>
         <p class="tick sub" data-t="top"></p>
-        <div class="plot" role="slider" tabindex="0" aria-label="Energy of each day" aria-valuemin="1" aria-valuemax="${DAYS}">
-          <svg aria-hidden="true" height="${PLOT}"><rect class="picked" y="0" height="${PLOT}" width="${SLOT}%"/><g class="days"></g>
+        <div class="plot" role="slider" tabindex="0" aria-valuemin="1">
+          <svg aria-hidden="true"><rect class="picked" y="0" height="100%"/><g class="days"></g>
             <line class="zero" x1="0" x2="100%"/></svg></div>
         <p class="tick sub exports" data-t="bottom"></p>
-        <div class="row sub"><span data-t="first"></span><span>Today</span></div>
+        <div class="row sub"><span data-t="first"></span><span data-t="last"></span></div>
+        <button type="button" class="pill open-days" data-t="open">Show days</button>
         <p class="sub" data-t="gap" hidden></p>
-        <details><summary>All days in words</summary><ul></ul></details>
+        <details><summary data-t="all"></summary><ul></ul></details>
       </div></section></div>`;
   /* Bar colours checked with the dataviz palette checker on both surfaces, also for colour blindness. */
   static css = `
     ha-card { --in: #257de0; --out: #c98500; --theirs: #00937c; }
     ha-card.dark { --in: #338ced; --out: #d28e05; --theirs: #00a888; }
-    /* Past bills do not change when a meter gives no reading. */
+    /* Past bills and months do not change when a meter gives no reading. */
     .silent:not(.stale) .fade { opacity: 1; filter: none; }
-    .silent:not(.stale) .daily { opacity: .7; filter: saturate(.35); }
-    .parts { display: grid; gap: 24px; }
+    .silent:not(.stale) .chart:not(.past) { opacity: .7; filter: saturate(.35); }
+    .parts { flex: 1 0 auto; display: grid; gap: 24px; }
     section { min-width: 0; }
-    @container (min-width: 700px) { .parts { grid-template-columns: 1fr 1fr; gap: 32px; } }
+    /* Beside a longer card the bars take some of the room. */
+    .daily, .chart { display: flex; flex-direction: column; }
+    .chart, .plot { flex: 1 0 auto; }
+    .plot { max-height: 260px; }
+    .daily > *, .chart > * { min-width: 0; }
+    @container (min-width: 600px) { .parts { grid-template-columns: 1fr 1fr; gap: 32px; } }
     .head { font-weight: 600; margin-bottom: 8px; }
     .bills { display: flex; flex-direction: column; gap: 14px; }
     .bill .row { flex-wrap: wrap; gap: 0 8px; }
     .bill dt:not(.sub), .cost { font-weight: 600; }
     .used { flex: 1; }
     .cost { margin-left: auto; }
+    .more { margin-top: 14px; }
+    /* The newest few. How many fit beside the chart depends on the width. */
+    @container (max-width: 599px) { .bills:not(.all-of-them) .past-few { display: none; } }
+    @container (min-width: 600px) { .bills:not(.all-of-them) .past-some, .more.few { display: none; } }
+    /* No room for the energy beside the name and the bill: dates are longer than the name of a month. */
     @container (max-width: 340px) { .used { flex: 1 0 100%; order: 1; } }
+    @container (min-width: 600px) and (max-width: 750px) { .used { flex: 1 0 100%; order: 1; } }
+    @container (max-width: 450px) { .dates .used { flex: 1 0 100%; order: 1; } }
+    @container (min-width: 600px) and (max-width: 930px) { .dates .used { flex: 1 0 100%; order: 1; } }
     @container (max-width: 250px) { .bills { font-size: 13px; } }
     .line { display: block; width: 100%; height: 8px; margin-top: 3px; border-radius: 3px; background: var(--track); }
     .theirs { margin-top: 3px; }
     .ours, .in { fill: var(--in); background: var(--in); }
     .tnb { fill: var(--theirs); }
     .out { fill: var(--out); background: var(--out); }
+    .pick { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+    .views { display: flex; }
+    .views button { padding: 0 12px; border-radius: 22px 0 0 22px; }
+    .views button + button { border-radius: 0 22px 22px 0; border-left: none; }
+    .views [aria-pressed="true"] { background: var(--track); font-weight: 600; }
+    .nav { flex: 1 1 190px; display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+    .nav button { flex: none; width: 44px; padding: 0 0 3px; border-radius: 22px; font-size: 22px; line-height: 1; }
+    .nav p { text-align: center; font-weight: 600; }
+    @container (min-width: 750px) { .nav { max-width: 270px; } }
+    .why { margin-bottom: 8px; }
+    .waiting { min-height: 260px; }
     .day { font-size: 16px; font-weight: 600; }
     .keys { display: flex; flex-wrap: wrap; gap: 0 16px; }
     .keys i { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 2px; }
     .tick { font-size: 12px; }
-    .plot { cursor: pointer; touch-action: pan-y; border-radius: 4px; }
+    .plot { position: relative; min-height: 131px; cursor: pointer; touch-action: pan-y; border-radius: 4px; }
     .plot:focus-visible, summary:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
-    .plot svg { display: block; width: 100%; border-top: 1px solid var(--track); }
+    .plot svg { position: absolute; inset: 0; width: 100%; height: 100%; box-sizing: border-box; border-top: 1px solid var(--track); }
     .picked { fill: var(--track); }
     .zero { stroke: var(--secondary-text-color); stroke-width: 1; }
-    /* Not finished: an outline with a light filling. */
+    /* Not finished, or not all of it: an outline with a light filling. */
     .open { fill-opacity: .35; stroke-width: 1.5; }
     .in.open { stroke: var(--in); }
     .out.open { stroke: var(--out); }
+    .open-days { align-self: flex-start; margin: 10px 0 4px; }
     details { margin-bottom: -10px; }
     summary { padding: 10px 0; cursor: pointer; }
     ul { margin: 0; padding-left: 18px; }
@@ -962,30 +1153,62 @@ class HistoryCard extends TnbCard {
 
   daily = DAILY;
   #ctx = null;
+  // What is chosen: days or months, the cycle by its start (null is the present one, also when a new one begins),
+  // and the day to read (null is the last one). In Month the year is that of the cycle.
+  #view = "day";
+  #cycle = null;
+  #day = null;
+  #all = false; // Every bill is shown, not only the newest.
+  // Two questions to the statistics, each { asked, answer }: the promise, and undefined until it is there.
   #key = "";
-  #asked; // The promise that `#answer` comes from.
-  #answer; // Undefined until there is one, and null when it did not work.
-  #picked = null; // The day to read, or null for the last one.
-  #bars = [];
+  #since = {};
+  #range = "";
+  #energy = {};
+  #first = null; // The first day with statistics, once the days around it have been seen.
+  #entry = null; // The home that the choice belongs to.
+  #cycles = []; // The oldest first.
+  #shown = []; // Those in the chart: the chosen one, or all of its year.
+  #bars = []; // What can be picked: { day, … } or cycleNumbers().
+  #days = null; // dayBars() of what is asked for, which starts before what is shown. Null without an answer.
+  #before = false; // There are statistics from before that.
+  #lead = 0; // Empty places before them, and all places.
+  #places = 1;
 
   built() {
     const plot = this.shadowRoot.querySelector(".plot");
     const point = ({ clientX }) => {
       const { left, width } = plot.getBoundingClientRect();
-      if (width) this.#pick(Math.floor((clientX - left) / width * DAYS));
+      if (!width) return;
+      const place = Math.floor((clientX - left) / width * this.#places);
+      const at = Math.min(this.#places - 1, Math.max(0, place)) - this.#lead;
+      if (at in this.#bars) this.#pick(at); // Days that have not come yet are not there to pick.
     };
-    // By touch too: a tap anywhere picks the day at that place, however thin its bar is.
-    plot.addEventListener("pointermove", point);
+    // By touch too: a tap anywhere picks the bar at that place, however thin it is.
     plot.addEventListener("pointerdown", point);
+    // Not a month that the mouse only passes on its way to the button below.
+    plot.addEventListener("pointermove", (event) => { if (this.#view === "day" || event.buttons) point(event); });
     plot.addEventListener("keydown", (event) => {
       if (event.altKey || event.ctrlKey || event.metaKey) return; // The browser's, e.g. to go back.
-      const at = this.#index();
+      const at = this.#index(), far = this.#view === "day" ? 7 : 3;
       const to = {
-        ArrowLeft: at - 1, ArrowDown: at - 1, ArrowRight: at + 1, ArrowUp: at + 1, PageDown: at - 7, PageUp: at + 7, Home: 0, End: DAYS - 1,
+        ArrowLeft: at - 1, ArrowDown: at - 1, ArrowRight: at + 1, ArrowUp: at + 1, PageDown: at - far, PageUp: at + far, Home: 0, End: Infinity,
       }[event.key];
       if (to === undefined) return;
       event.preventDefault();
       this.#pick(to);
+    });
+    const click = (name, act) => this.shadowRoot.querySelector(`[data-t="${name}"]`).addEventListener("click", act);
+    click("by-day", () => this.#choose({ view: "day" }));
+    click("by-month", () => this.#choose({ view: "month" }));
+    click("back", () => this.#step(-1));
+    click("on", () => this.#step(1));
+    click("open", () => {
+      this.#choose({ view: "day" });
+      plot.focus({ preventScroll: true }); // The button is gone.
+    });
+    click("more", () => {
+      this.#all = !this.#all;
+      this.#bills(this.#ctx.data);
     });
   }
 
@@ -993,35 +1216,104 @@ class HistoryCard extends TnbCard {
     this.#ctx = ctx;
     this.#bills(ctx.data);
     this.looked();
-    this.#days();
+    this.#draw();
   }
 
-  /** Ask for the daily numbers, but only for someone who can see them. */
-  looked() {
+  // ---- the choice ----
+
+  /** The chosen cycle, or the present one when it is no longer there. */
+  get #chosen() {
+    const all = this.#cycles, start = this.#cycle;
+    return (start === null ? all : all.filter((cycle) => cycle.start <= start)).at(-1) ?? all[0];
+  }
+
+  #choose({ view = this.#view, cycle = this.#chosen }) {
+    this.#view = view;
+    this.#cycle = cycle.now ? null : cycle.start;
+    this.#day = null;
+    this.looked(true);
+    this.#draw();
+  }
+
+  /** The cycle or year that is `by` further, or undefined at the end. Of a year its last cycle. */
+  #beside(by) {
+    const chosen = this.#chosen;
+    if (this.#view === "day") return this.#cycles[this.#cycles.indexOf(chosen) + by];
+    const year = (cycle) => cycle.start.slice(0, 4), years = [...new Set(this.#cycles.map(year))];
+    const wanted = years[years.indexOf(year(chosen)) + by];
+    return wanted && this.#cycles.filter((cycle) => year(cycle) === wanted).at(-1);
+  }
+
+  #step(by) {
+    const cycle = this.#beside(by);
+    if (cycle) this.#choose({ cycle });
+  }
+
+  // ---- the statistics ----
+
+  /** The cycles, and the days that are needed for what is chosen: { from, to }, or null. */
+  #plan() {
+    const { data } = this.#ctx;
+    this.#cycles = core.billingCycles(data, this.#first ?? this.#since.answer?.month ?? null);
+    const chosen = this.#chosen, year = chosen.start.slice(0, 4);
+    this.#shown = this.#view === "day" ? [chosen] : this.#cycles.filter((cycle) => cycle.start.startsWith(year));
+    const wanted = this.#view === "day" ? this.#shown : this.#shown.filter(core.needsDays);
+    return wanted.length ? { from: core.leadOf(wanted[0].start), to: wanted.at(-1).end } : null;
+  }
+
+  /** Ask for the numbers, but only for someone who can see them. `again` also after a failure. */
+  looked(again = false) {
     if (!this.#ctx) return;
-    const { data, entities, zone } = this.#ctx;
-    const ids = { imports: entities.import_energy, exports: data.export ? entities.export_energy : undefined }, key = JSON.stringify(ids);
-    if (key !== this.#key) this.#asked = this.#answer = undefined; // Those were the numbers of other entities, maybe of another home.
+    const { entry, data, entities, zone } = this.#ctx;
+    if (this.#entry !== null && entry !== this.#entry) this.#cycle = this.#day = null;
+    this.#entry = entry;
+    const ids = { imports: entities.import_energy, exports: data.export ? entities.export_energy : undefined }, key = JSON.stringify([entry, ids]);
+    if (key !== this.#key) { // Those were the numbers of other entities, maybe of another home.
+      this.#since = {};
+      this.#energy = {};
+      this.#first = null;
+    }
     this.#key = key;
+    const days = this.#plan(), range = JSON.stringify(days);
+    if (range !== this.#range) this.#energy = {}; // An answer that is still to come belongs to what was chosen before.
+    this.#range = range;
     if (!this.visible || !ids.imports || this.hass.connected === false) return;
-    const asked = this.daily.get(this.hass, ids, zone);
-    if (asked === this.#asked) return;
-    this.#asked = asked;
+    this.#ask(this.#since, this.daily.first(this.hass, ids, zone, again));
+    if (days) this.#ask(this.#energy, this.daily.days(this.hass, ids, days, zone, again));
+  }
+
+  #ask(question, asked) {
+    if (question.asked === asked) return;
+    question.asked = asked;
     asked.then((answer) => {
-      if (asked !== this.#asked) return;
-      this.#answer = answer;
-      this.#days();
+      if (question.asked !== asked || (question !== this.#since && question !== this.#energy)) return;
+      question.answer = answer;
+      this.#learn();
+      this.looked();
+      this.#draw();
     });
   }
 
+  /** The monthly statistics give the first month only. The days that are read around it tell the first day. */
+  #learn() {
+    const month = this.#since.answer?.month, { answer } = this.#energy;
+    if (!answer || !month || this.#first || JSON.parse(this.#range).from > month) return;
+    const [day] = [answer.import, answer.export].flatMap((days) => Object.keys(days ?? {})).sort();
+    if (day) this.#first = day;
+  }
+
+  // ---- the bills ----
+
   #bills({ history, cycle, updated, export: exports }) {
-    const count = history.length, root = this.shadowRoot;
+    const count = history.length, root = this.shadowRoot, bills = root.querySelector(".bills");
     this.write("head", count ? `Last ${count > 1 ? `${count} bills` : "bill"}, as calculated here` : "");
     this.write("none", count ? "" : `Your first bill appears after ${core.dateText(cycle.end)}.`);
     const most = Math.max(0, ...history.flatMap((bill) => [bill.cost, bill.actual_cost]));
     const draw = (rect, value) => rect.setAttribute("width", `${most && value ? round(value / most * 100) : 0}%`);
-    this.list(root.querySelector(".bills"), BILL, history, (node, bill) => {
-      const [ours, theirs] = node.querySelectorAll(".cost"), known = bill.actual_cost !== null;
+    this.list(bills, BILL, history, (node, bill) => {
+      const [ours, theirs] = node.querySelectorAll(".cost"), known = bill.actual_cost !== null, place = history.indexOf(bill);
+      node.classList.toggle("past-few", place >= FEW);
+      node.classList.toggle("past-some", place >= SOME);
       node.querySelector("dt").textContent = core.billPeriod(bill, updated);
       node.querySelector(".used").textContent = core.billEnergy(bill, exports);
       // No line at all for an unknown bill, and an empty one for RM0.00.
@@ -1032,60 +1324,115 @@ class HistoryCard extends TnbCard {
       draw(node.querySelector(".tnb"), bill.actual_cost);
       for (const part of node.querySelectorAll(".theirs")) part.toggleAttribute("hidden", !known);
     });
+    bills.classList.toggle("all-of-them", this.#all);
+    bills.classList.toggle("dates", history.some((bill) => core.billPeriod(bill, updated).includes(" to ")));
+    const more = root.querySelector('[data-t="more"]');
+    this.write("more", count > FEW ? (this.#all ? "Show fewer bills" : `Show all ${count} bills`) : "");
+    more.classList.toggle("few", count <= SOME);
+    more.setAttribute("aria-expanded", this.#all);
   }
 
+  // ---- the chart ----
+
   #index() {
-    const at = this.#bars.findIndex((bar) => bar.day === this.#picked);
-    return at < 0 ? DAYS - 1 : at;
+    const { start } = this.#chosen;
+    const at = this.#bars.findIndex((bar) => (bar.cycle ? bar.cycle.start === start : bar.day === this.#day));
+    return at < 0 ? this.#bars.length - 1 : at;
   }
 
   #pick(index) {
-    if (!this.#bars.length) return;
-    const { day } = this.#bars[Math.min(DAYS - 1, Math.max(0, index))];
-    if (day === this.#picked) return;
-    this.#picked = day;
+    const bar = this.#bars[Math.min(this.#bars.length - 1, Math.max(0, index))];
+    if (!bar || bar === this.#bars[this.#index()]) return;
+    if (bar.cycle) this.#cycle = bar.now ? null : bar.cycle.start;
+    else this.#day = bar.day;
     this.#read();
   }
 
-  /** The bars of the last days. */
-  #days() {
-    const root = this.shadowRoot, chart = root.querySelector(".chart"), { data, entities, now, zone } = this.#ctx;
-    if (!chart) return; // In a reload. fill() draws it later.
-    const answer = entities.import_energy ? this.#answer : undefined;
-    const some = answer && [answer.import, answer.export].some((days) => days && Object.keys(days).length);
+  /** The buttons over the chart. They work whatever the statistics say. */
+  #buttons() {
+    const root = this.shadowRoot, month = this.#view === "month", chosen = this.#chosen;
+    const button = (name) => root.querySelector(`[data-t="${name}"]`);
+    button("by-day").setAttribute("aria-pressed", !month);
+    button("by-month").setAttribute("aria-pressed", month);
+    button("back").setAttribute("aria-label", month ? "Previous year" : "Previous billing cycle");
+    button("on").setAttribute("aria-label", month ? "Next year" : "Next billing cycle");
+    // Not `disabled`, which would take the focus away.
+    button("back").setAttribute("aria-disabled", !this.#beside(-1));
+    button("on").setAttribute("aria-disabled", !this.#beside(1));
+    this.write("shown", month ? chosen.start.slice(0, 4) : core.cycleName(chosen));
+  }
+
+  /** What there is to say instead of bars, or besides them. */
+  #why(some, needed) {
+    const { data, entities } = this.#ctx, month = this.#view === "month", { answer } = this.#energy;
     const lost = data.export && !entities.export_energy;
-    let why = "";
-    if (!entities.import_energy) why = missing("Import Energy", "The energy of each day needs");
-    else if (answer === null) why = "Daily energy is not available right now.";
-    else if (answer && !some) why = "No daily energy is recorded.";
-    else if (some && lost) why = missing("Export Energy", "The energy to TNB of each day needs");
-    this.write("why", why);
-    root.querySelector(".daily").hidden = !some && !why;
+    if (needed && !entities.import_energy) return missing("Import Energy", month ? "The energy of months without a bill needs" : "The energy of each day needs");
+    if (needed && answer === undefined) return "Loading the energy…";
+    if (needed && answer === null) return month ? "The energy of months without a bill is not available right now." : "Daily energy is not available right now.";
+    if (!some) return month ? "No energy is recorded in this year." : "No daily energy is recorded for these days.";
+    if (needed && lost) return missing("Export Energy", `The energy to TNB of ${month ? "months without a bill" : "each day"} needs`);
+    return this.#since.answer === null ? "Whether there is older energy is not known right now." : "";
+  }
+
+  #draw() {
+    const root = this.shadowRoot, chart = root.querySelector(".chart");
+    if (!chart) return; // In a reload. fill() draws it later.
+    const { data, entities, now, zone } = this.#ctx, month = this.#view === "month", needed = this.#plan();
+    this.#buttons();
+    const answer = entities.import_energy ? this.#energy.answer : undefined, today = core.dayOf(now, zone);
+    const loading = Boolean(needed && entities.import_energy && answer === undefined);
+    // The days before the first one that is shown tell whether there was a gap.
+    const last = needed && needed.to < today ? needed.to : today;
+    this.#before = needed ? this.#since.answer?.month < needed.from : false;
+    this.#days = answer && needed ? core.dayBars(answer, needed.from, last) : null;
+    if (month) {
+      const sent = Boolean(entities.export_energy);
+      this.#bars = loading ? [] : this.#shown.map((cycle) => core.cycleNumbers(cycle, data, { bars: this.#days, before: this.#before, sent }));
+      const monthOf = (cycle) => Number(cycle.start.slice(5, 7));
+      this.#lead = monthOf(this.#shown[0]) - 1; // So that a year with a few months only has the same places.
+      this.#places = this.#lead + this.#shown.length + 12 - monthOf(this.#shown.at(-1));
+    } else {
+      this.#bars = (this.#days ?? []).filter((bar) => bar.day >= this.#chosen.start);
+      this.#lead = 0;
+      this.#places = Math.round((Date.parse(this.#chosen.end) - Date.parse(this.#chosen.start)) / (24 * HOUR)) + 1;
+    }
+    const some = this.#bars.some((bar) => [bar.import, bar.export, bar.cost ?? null].some((value) => value !== null));
+    this.write("why", this.#why(some, needed));
+    root.querySelector(".why").classList.toggle("waiting", loading);
     chart.hidden = !some;
-    this.#bars = some ? core.dailyBars(answer, DAYS, core.dayOf(now, zone)) : [];
+    chart.classList.toggle("past", !month && !this.#chosen.now);
     if (!some) return;
 
-    const out = data.export && !lost, most = (side) => core.niceTop(Math.max(0, ...this.#bars.map((bar) => bar[side] || 0)));
-    const top = most("import"), bottom = out ? most("export") : 0, scale = PLOT / (top + bottom), zero = top * scale;
-    // Even a little is drawn. What dayWords() does not give as an amount is not.
-    const size = (kwh) => (kwh > 0 ? Math.max(2, kwh * scale) : 0);
-    const sent = (bar) => (bar.export === 0 && bar.import > 0 ? 2 : size(bar.export));
+    const out = data.export && (month || Boolean(entities.export_energy)), slot = 100 / this.#places;
+    const most = (side) => core.niceTop(Math.max(0, ...this.#bars.map((bar) => bar[side] || 0)));
+    const top = most("import"), bottom = out ? most("export") : 0, scale = 100 / (top + bottom), zero = top * scale; // In % of the plot's height.
+    // Even a little is drawn. What the words do not give as an amount is not.
+    const little = 1.6, size = (kwh) => (kwh > 0 ? Math.max(little, kwh * scale) : 0);
+    const sent = (bar) => (bar.export === 0 && bar.import > 0 ? little : size(bar.export));
+    const part = (value) => (value ? `${round2(value)}%` : "0");
     this.list(root.querySelector(".days"), '<g><rect class="in" rx="1.5"/><rect class="out" rx="1.5"/></g>', this.#bars, (node, bar) => {
-      const [up, down] = node.children, high = size(bar.import), open = bar.day >= answer.day;
-      const place = { x: `${round2((this.#bars.indexOf(bar) + 0.15) * SLOT)}%`, width: `${round2(0.7 * SLOT)}%` };
+      const [up, down] = node.children, high = size(bar.import), open = month ? core.isPart(bar) : bar.day >= answer.day;
+      const place = { x: `${round2((this.#lead + this.#bars.indexOf(bar) + 0.15) * slot)}%`, width: `${round2(0.7 * slot)}%` };
       const set = (rect, more) => {
         for (const [key, value] of Object.entries({ ...place, ...more })) rect.setAttribute(key, value);
         rect.classList.toggle("open", open);
       };
-      set(up, { y: round2(zero - high), height: round2(high) });
-      set(down, { y: round2(zero), height: out ? round2(sent(bar)) : 0 });
+      set(up, { y: part(zero - high), height: part(high) });
+      set(down, { y: part(zero), height: part(out && sent(bar)) });
     });
     const line = root.querySelector(".zero");
-    for (const key of ["y1", "y2"]) line.setAttribute(key, round2(Math.min(PLOT - 0.5, zero)));
+    for (const key of ["y1", "y2"]) line.setAttribute(key, part(Math.min(99.6, zero)));
     for (const node of root.querySelectorAll(".exports")) node.hidden = !out;
     this.write("top", `${top} kWh`);
     if (out) this.write("bottom", `${bottom} kWh`);
-    this.write("first", core.dateText(this.#bars[0].day));
+    this.write("first", month ? "January" : core.dateText(this.#chosen.start));
+    this.write("last", month ? "December" : core.dateText(this.#chosen.end));
+    const plot = root.querySelector(".plot");
+    plot.setAttribute("aria-label", `Energy of each ${this.#view}`);
+    plot.setAttribute("aria-valuemax", this.#bars.length);
+    root.querySelector(".picked").setAttribute("width", `${round2(slot)}%`);
+    root.querySelector('[data-t="open"]').hidden = !month;
+    this.write("all", `All ${this.#view}s in words`);
     // The newest first, as the bills.
     this.list(root.querySelector("ul"), "<li></li>", this.#bars.map((_, i) => this.#words(i)).reverse(), (node, words) => {
       node.textContent = words;
@@ -1097,25 +1444,31 @@ class HistoryCard extends TnbCard {
   #about(index) {
     const { data, entities, now, zone } = this.#ctx;
     return {
-      today: core.dayOf(now, zone), open: this.#bars[index].day >= this.#answer.day, exports: data.export && Boolean(entities.export_energy),
-      after: core.afterGap(this.#bars, index),
+      today: core.dayOf(now, zone), open: this.#bars[index].day >= this.#energy.answer.day, exports: data.export && Boolean(entities.export_energy),
+      after: core.afterGap(this.#days, this.#days.indexOf(this.#bars[index]), this.#before),
     };
   }
 
+  /** The bar in one line. */
   #words(index) {
-    return core.dayText(this.#bars[index], this.#about(index));
+    const bar = this.#bars[index];
+    return this.#view === "month" ? core.cycleLine(bar, this.#ctx.data.export, bar.cycle.start) : core.dayText(bar, this.#about(index));
   }
 
-  /** The picked day in numbers over the bars, and for screen readers. */
+  /** The picked bar in numbers over the chart, and for screen readers. */
   #read() {
-    const root = this.shadowRoot, index = this.#index(), bar = this.#bars[index], about = this.#about(index);
-    const words = core.dayWords(bar, about);
-    this.write("day", core.dayTitle(bar, about));
+    const root = this.shadowRoot, index = this.#index(), bar = this.#bars[index], month = this.#view === "month";
+    const about = month ? null : this.#about(index);
+    const words = month ? core.cycleWords(bar, this.#ctx.data.export, bar.cycle.start) : core.dayWords(bar, about);
+    this.write("day", month ? words.title : core.dayTitle(bar, about));
     this.write("in", words.import);
     this.write("out", words.export);
     root.querySelector('[data-t="sent"]').hidden = words.export === "";
-    this.write("gap", about.after ? core.AFTER_GAP : "");
-    root.querySelector(".picked").setAttribute("x", `${round2(index * SLOT)}%`);
+    root.querySelector('[data-t="money"]').hidden = !month;
+    this.write("bill", words.bill ?? "");
+    this.write("theirs", words.theirs ?? "");
+    this.write("gap", month ? words.note : about.after ? core.AFTER_GAP : "");
+    root.querySelector(".picked").setAttribute("x", `${round2((this.#lead + index) * 100 / this.#places)}%`);
     const plot = root.querySelector(".plot");
     plot.setAttribute("aria-valuenow", index + 1);
     plot.setAttribute("aria-valuetext", this.#words(index));
@@ -1128,6 +1481,7 @@ const round2 = (value) => Math.round(value * 100) / 100;
 
 class SolarCard extends TnbCard {
   static title = "Solar";
+  static tall = ["250px", "170px"];
   static meters = ["import", "export"]; // The credit is never more than the charges of the usage.
   static size = 5;
   static hiddenWords = "This card needs an export sensor. Without it, the card is hidden on the dashboard.";
@@ -1139,6 +1493,15 @@ class SolarCard extends TnbCard {
     .sent b { display: block; font-size: 34px; font-weight: 700; line-height: 1.1; color: var(--gold); }
     .facts { display: flex; flex-direction: column; gap: 6px; font-size: 15px; }
     .facts dd { font-weight: 600; white-space: nowrap; }
+    /* Three numbers beside each other. */
+    @container (min-width: 700px) {
+      .pad > .fade { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px 32px; align-content: start; }
+      .facts { display: contents; }
+      .facts .row { flex-direction: column-reverse; align-items: flex-start; justify-content: flex-end; gap: 0; }
+      .facts dt { font-size: 14px; }
+      .facts dd { font-size: 34px; font-weight: 700; line-height: 1.1; }
+      .fade > .sub { grid-column: 1 / -1; }
+    }
   `;
 
   shows(data) {
@@ -1146,12 +1509,12 @@ class SolarCard extends TnbCard {
   }
 
   fill({ data }) {
-    const { sent, credit } = core.solarTexts(data);
+    const { sent, credit, balance } = core.solarTexts(data);
     this.write("side", core.cycleText(data.cycle));
     this.write("sent", sent);
     this.write("since", `sent to TNB since ${core.dateText(data.cycle.start)}`);
     this.write("credit", credit);
-    this.write("balance", core.energyText(data.nem.balance));
+    this.write("balance", balance);
   }
 }
 
@@ -1251,7 +1614,14 @@ define("tnb-afa-card", AfaCard, "AFA limit", "Usage against the AFA limit, and w
 define("tnb-bill-card", BillCard, "bill so far", "The bill of this cycle, line by line.");
 define("tnb-rates-card", RatesCard, "today's rates", "Today's peak and off-peak hours, and now. For the Time of Use tariff.");
 define("tnb-afa-rate-card", AfaRateCard, "AFA rate", "The AFA rate and where it comes from, with a field for your own.");
-define("tnb-history-card", HistoryCard, "history", "Your last 12 bills, and the energy of each of the last 30 days.");
+define("tnb-history-card", HistoryCard, "history", "Your last 12 bills, and the energy of each day or month.");
 define("tnb-solar-card", SolarCard, "solar", "Energy sent to TNB, the credit on this bill and the NEM balance. For homes with an export sensor.");
+
+/** When both other files are there. Not for a second copy of this file, whose cards are not the ones in use. */
+export const ready = customElements.get("tnb-home-card") !== HomeCard ? null : FILES.start().then((files) => {
+  [core, scene] = files;
+  for (const card of WAITING) draw(card);
+  WAITING.clear();
+});
 
 console.info("TNB Calculator cards");

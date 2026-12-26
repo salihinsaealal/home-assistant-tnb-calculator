@@ -1,6 +1,8 @@
 // The house of the TNB Calculator cards: what it shows (sceneView), its drawing (sceneMarkup, SCENE_CSS),
 // and the two together (paint). No imports: the card passes in what tnb-core.js works out.
 
+export const VERSION = "5.0.2"; // Checked by tnb-cards.js.
+
 // ---- what it shows ----
 
 // Hour, sky at the top, middle and horizon, daylight, colour and strength of the light on the land.

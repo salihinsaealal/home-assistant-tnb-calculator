@@ -1,6 +1,7 @@
 // Words, numbers and states of the TNB Calculator cards. No browser needed; tested with node --test.
 // Text is plain: whoever puts it in HTML must escape it. Bills are not calculated here.
 
+export const VERSION = "5.0.2"; // Checked by tnb-cards.js.
 const UNKNOWN = "—";
 const DIP = 50; // In W.
 const WATTS = { W: 1, kW: 1000 };
@@ -224,6 +225,8 @@ export function solarTexts(data) {
     sent: none ? UNKNOWN : energyText(data.nem.exported),
     // On the bill it is a line below zero. Here the name says that it is a credit.
     credit: money(none || uncounted(data) ? null : 0 - data.bill.solar_credit),
+    // What this bill leaves over is part of it, so it is as unknown as the bill.
+    balance: uncounted(data) ? UNKNOWN : energyText(data.nem.balance),
   };
 }
 
@@ -363,13 +366,16 @@ export function dailyKwh(rows, timeZone) {
   return days;
 }
 
-/** The last `days` days up to `today`. `statistics` holds dailyKwh() of import and export; null is no data. */
-export function dailyBars(statistics, days, today) {
-  const last = Date.parse(today); // Midnight UTC, where every day has 24 hours.
-  return Array.from({ length: days }, (_, i) => {
-    const day = new Date(last - (days - 1 - i) * DAY).toISOString().slice(0, 10);
-    return { day, import: statistics.import?.[day] ?? null, export: statistics.export?.[day] ?? null };
-  });
+/** The date `days` after a date. In UTC, where every day has 24 hours. */
+export const addDays = (iso, days) => new Date(Date.parse(iso) + days * DAY).toISOString().slice(0, 10);
+
+/** Each day from `from` to `to`. `statistics` holds dailyKwh() of import and export; null is no data. */
+export function dayBars(statistics, from, to) {
+  const days = [];
+  for (let day = from; day <= to; day = addDays(day, 1)) {
+    days.push({ day, import: statistics.import?.[day] ?? null, export: statistics.export?.[day] ?? null });
+  }
+  return days;
 }
 
 /** Energy with its unit. A little is not nothing. */
@@ -386,9 +392,10 @@ export const AFTER_GAP = "This may include energy of the days before it.";
 /**
  * Whether a day may hold the usage of the days before it: they have none, and the meter was there already.
  * While a meter is offline the statistics have no rows, or say 0, and all of it comes on the day it is back.
+ * `before` tells that there are statistics from before the first of `bars`.
  */
-export function afterGap(bars, index) {
-  return bars[index].import > 0 && index > 0 && !(bars[index - 1].import > 0) && bars.slice(0, index).some((bar) => bar.import !== null);
+export function afterGap(bars, index, before = false) {
+  return bars[index].import > 0 && index > 0 && !(bars[index - 1].import > 0) && (before || bars.slice(0, index).some((bar) => bar.import !== null));
 }
 
 /**
@@ -428,6 +435,136 @@ export function billPeriod({ key, start, end }, updated) {
   if (same && start.endsWith("-01") && next.slice(8, 10) === "01") return month(start) + year(start);
   const short = (iso) => `${Number(iso.slice(8, 10))} ${month(iso).slice(0, 3)}`;
   return `${same ? Number(start.slice(8, 10)) : short(start)} to ${short(end)}${year(end)}`;
+}
+
+// ---- billing cycles ----
+
+const DATE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+const MOST_CYCLES = 600; // 50 years. More than that is a damaged date.
+const dayOfMonth = (iso) => Number(iso.slice(8, 10));
+
+/** The last date before `start` on this day of the month, or on the last day of a month that is too short. */
+function before(start, day) {
+  const [year, month] = start.split("-").map(Number);
+  for (let back = 0; ; back++) {
+    const last = new Date(Date.UTC(year, month - back, 0)).getUTCDate();
+    const at = new Date(Date.UTC(year, month - back - 1, Math.min(day, last))).toISOString().slice(0, 10);
+    if (at < start) return at;
+  }
+}
+
+/** The day of the month on which a cycle starts, also when its own month is too short to have it. */
+function billingDay({ start, end }) {
+  const day = dayOfMonth(start), next = dayOfMonth(addDays(end, 1));
+  // A cycle is never longer than a month, so a later day next time means that this one was cut.
+  return dayOfMonth(addDays(start, 1)) === 1 ? Math.max(day, next) : day;
+}
+
+/**
+ * All billing cycles, the oldest first and without a day between them: { start, end, bill, now }.
+ * The dates come from the present cycle and from the past bills that have them. What is missing is taken back
+ * from the next known start, on the same day of the month, as far as `first`, the first day with statistics
+ * or null, and the oldest bill.
+ */
+export function billingCycles({ cycle, history }, first) {
+  const cycles = [{ start: cycle.start, end: cycle.end, bill: null, now: true }], months = []; // The newest first, until the end.
+  const oldest = () => cycles[cycles.length - 1];
+  /** One more, that starts on `from` at the earliest. */
+  const back = (from = "") => {
+    const { start } = oldest(), at = before(start, billingDay(oldest()));
+    cycles.push({ start: at < from ? from : at, end: addDays(start, -1), bill: null, now: false });
+  };
+  const fill = (from) => { while (oldest().start > from && cycles.length < MOST_CYCLES) back(from); };
+
+  const bills = history.map((bill) => ({ bill, start: bill.start ?? bill.key, end: bill.end }));
+  for (const { bill, start, end } of bills.sort((a, b) => (a.start < b.start ? 1 : -1))) {
+    // An entry of 4.5.0 has no dates. A key with only the month is matched below.
+    if (/^\d{4}-(0[1-9]|1[0-2])$/.test(start)) months.push(bill);
+    if (!DATE.test(start) || start >= oldest().start) continue;
+    if (DATE.test(end ?? "") && end >= start) {
+      fill(addDays(end, 1));
+      cycles.push({ start, end: addDays(oldest().start, -1), bill, now: false });
+    } else {
+      fill(start);
+      oldest().bill = bill;
+    }
+  }
+  const month = months.length ? months[months.length - 1].key : null;
+  while (((first && oldest().start > first) || (month && oldest().start.slice(0, 7) > month)) && cycles.length < MOST_CYCLES) back();
+  for (const bill of months) {
+    const own = cycles.find((c) => !c.now && !c.bill && c.start.startsWith(bill.key));
+    if (own) own.bill = bill;
+  }
+  return cycles.reverse();
+}
+
+/** The name of a cycle, the same as in the list of bills. The year is left out when it is that of `updated`. */
+export const cycleName = ({ start, end, bill }, updated = "") => billPeriod(bill ?? { key: start, start, end }, updated);
+
+/** The first day to ask for with a cycle: the 1st of a month, so that the monthly statistics tell what was before it. */
+export const leadOf = (start) => `${addDays(start, -1).slice(0, 7)}-01`;
+
+/** Whether the energy of a cycle has to come from the statistics. A cycle belongs to the year it starts in. */
+export const needsDays = ({ now, bill }) => !now && !known(bill?.kwh);
+
+/**
+ * The energy and bill of a cycle: from its own bill, so far for the present one, and else the sum of its days.
+ * `bars` are dayBars() from some day before it, `before` as in afterGap(). Without `bars` its days are not known.
+ * `sent` is false when there are no statistics of the energy to TNB.
+ * Of the sum, `missing` counts the days without a number, and `quiet` the last ones that say 0: after them the
+ * energy may have come later, in the next cycle.
+ */
+export function cycleNumbers(cycle, data, { bars = null, before = false, sent = true } = {}) {
+  const { bill, now } = cycle, exports = data.export, found = { cycle, now, cost: null, actual: null, summed: false, missing: 0, quiet: 0, days: 0, after: false };
+  if (now) {
+    const none = uncounted(data);
+    return { ...found, import: none ? null : data.usage, export: exports && !unsent(data) ? data.nem.exported : null, cost: none ? null : data.bill.total };
+  }
+  if (bill) Object.assign(found, { cost: bill.cost, actual: bill.actual_cost });
+  if (!needsDays(cycle)) return { ...found, import: bill.kwh, export: exports ? bill.export_kwh : null };
+
+  const at = (bars ?? []).findIndex((bar) => bar.day === cycle.start);
+  if (at < 0) return { ...found, import: null, export: null };
+  const own = bars.slice(at).filter((bar) => bar.day <= cycle.end);
+  const sum = (side) => {
+    const numbers = own.map((bar) => bar[side]).filter(known);
+    return numbers.length ? numbers.reduce((all, kwh) => all + kwh, 0) : null;
+  };
+  return {
+    ...found, import: sum("import"), export: exports && sent ? sum("export") : null, summed: true, days: own.length,
+    missing: own.filter((bar) => !known(bar.import) || (exports && sent && !known(bar.export))).length,
+    quiet: [...own].reverse().findIndex((bar) => bar.import !== 0),
+    // Only energy from before this cycle matters here: a gap within it is in the sum.
+    after: own.some((bar) => bar.import > 0) && at > 0 && !(bars[at - 1].import > 0) && (before || bars.slice(0, at).some((bar) => bar.import !== null)),
+  };
+}
+
+const partly = (numbers) => numbers.summed && known(numbers.import ?? numbers.export) && (numbers.missing > 0 || numbers.quiet > 0);
+/** Whether the bar of a cycle is not the whole of it. */
+export const isPart = (numbers) => numbers.now || partly(numbers);
+
+/** The energy and bill of a cycle in words. `updated` as in cycleName(). */
+export function cycleWords(numbers, exports, updated) {
+  const { cycle, now, cost, actual, summed, missing, quiet, days, after } = numbers, { import: used, export: sent } = numbers;
+  const bill = (name, value) => `${name} ${known(value) ? money(value) : "not known"}`;
+  const part = partly(numbers), nothing = summed && used === null && sent === null;
+  const lacks = missing ? `Numbers are missing for ${missing} of ${days} days` : `No usage is recorded for the last ${quiet > 1 ? `${quiet} days` : "day"}`;
+  return {
+    title: cycleName(cycle, updated) + (now ? ", so far" : part ? ", not complete" : ""),
+    import: nothing ? "no data" : summed && used === 0 ? "no usage recorded" : energyText(used),
+    export: exports && !nothing && (sent !== 0 || used > 0) ? energyText(sent) : "",
+    bill: now ? bill("Bill so far", cost) : cycle.bill ? bill("Bill", cost) : "No bill kept for this month",
+    theirs: known(actual) ? bill("TNB's bill", actual) : "",
+    note: [part && `${lacks}, so this may not be all of it.`, after && AFTER_GAP].filter(Boolean).join(" "),
+  };
+}
+
+/** The same in one line. */
+export function cycleLine(numbers, exports, updated) {
+  const { title, import: used, export: sent, bill, theirs, note } = cycleWords(numbers, exports, updated);
+  const energy = numbers.import > 0 ? `${used} from TNB` : sent ? `from TNB ${used}` : used;
+  const out = sent && (known(numbers.export) ? `${sent} to TNB` : `to TNB ${sent}`);
+  return `${title}: ${[energy, out, bill[0].toLowerCase() + bill.slice(1), theirs].filter(Boolean).join(", ")}${note ? `. ${note}` : ""}`;
 }
 
 /** The energy of a past bill, as far as it is known. */
