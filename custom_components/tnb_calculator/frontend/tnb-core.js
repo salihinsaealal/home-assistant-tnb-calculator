@@ -21,12 +21,30 @@ const DECORATIONS = [
 const known = (v) => typeof v === "number" && Number.isFinite(v);
 // Up to one decimal. Rounded up, so that a little over or left never reads as 0.
 const amount = (kwh) => Math.ceil(Math.round(kwh * 1e6) / 1e5) / 10;
-const used = (kwh) => Math.round(kwh * 10) / 10;
+/** Energy used, up to one decimal. */
+export const kwhText = (kwh) => String(Math.round(kwh * 10) / 10);
 
 export function money(value) {
   if (!known(value)) return UNKNOWN;
   const text = Math.abs(value).toFixed(2);
   return `${value < 0 && text !== "0.00" ? "-" : ""}RM${text}`;
+}
+
+/** Power without its direction. */
+export function powerText(value) {
+  return known(value) ? `${Math.abs(Math.round(value)).toLocaleString("en-US")} W` : UNKNOWN;
+}
+
+/** "5 December", of a date or a time in ISO form. */
+export function dateText(iso) {
+  const [, month, day] = iso.slice(0, 10).split("-").map(Number);
+  return `${day} ${MONTHS[month - 1]}`;
+}
+
+/** The dates of a cycle: "1 to 31 December", "20 December to 19 January". */
+export function cycleText({ start, end }) {
+  const from = start.slice(0, 7) === end.slice(0, 7) ? Number(start.slice(8, 10)) : dateText(start);
+  return `${from} to ${dateText(end)}`;
 }
 
 /** A power sensor's reading in W, or null when it cannot be told. */
@@ -96,18 +114,29 @@ function why(data, now, timeZone) {
   return day === "Fri" ? "off-peak all weekend" : "off-peak overnight";
 }
 
+const capital = (text) => text[0].toUpperCase() + text.slice(1);
+
+/** Today's peak and off-peak: what is now, how far the day has gone in %, and whether it has no peak. */
+export function ratesToday(data, now, timeZone) {
+  return {
+    line: capital(why(data, now, timeZone)),
+    now: Math.round(local(now, timeZone).hour / 24 * 1000) / 10,
+    free: Boolean(data.free_day),
+  };
+}
+
 /** The two lines over the house. */
 export function headline(data, flow, now, timeZone) {
   const { grid, dir } = flow;
   const reason = data.tou ? why(data, now, timeZone) : "";
   if (grid === null) {
-    if (!data.tou) return { title: "This month", line: `${used(data.usage)} kWh used so far` };
+    if (!data.tou) return { title: cycleText(data.cycle), line: `${kwhText(data.usage)} kWh used so far` };
     return {
       title: data.peak_now ? "Peak rate now" : "Off-peak now",
-      line: reason[0].toUpperCase() + reason.slice(1),
+      line: capital(reason),
     };
   }
-  const power = `${Math.abs(Math.round(grid)).toLocaleString("en-US")} W`;
+  const power = powerText(grid);
   const then = reason && `, ${reason}`;
   if (dir === null) return { title: "Not using the grid", line: data.tou ? power + then : `${power} from TNB` };
   if (dir === "out") {
@@ -143,11 +172,19 @@ export function limitText(data) {
   };
 }
 
+/** The limit and how long it stays. */
+export function limitSpan({ limit, updated }) {
+  const { value, until, confirmed } = limit;
+  if (!confirmed) return `${value} kWh, not confirmed yet`;
+  if (!until) return `${value} kWh`;
+  const year = until.slice(0, 4);
+  return `${value} kWh until ${dateText(until)}${year === updated.slice(0, 4) ? "" : ` ${year}`}`;
+}
+
 /** "today" next to the data's own date, or else "on 5 December". Both times carry Home Assistant's offset. */
 function when(time, updated) {
   if (time.slice(0, 10) === updated.slice(0, 10)) return "today";
-  const [, month, day] = time.slice(0, 10).split("-").map(Number);
-  return `on ${day} ${MONTHS[month - 1]}`;
+  return `on ${dateText(time)}`;
 }
 
 /** The AFA rate and where it comes from. */
@@ -182,6 +219,26 @@ export function billRows(data) {
     row("Retail charge", bill.retail, true),
     row("Service tax", bill.service_tax, true),
   ];
+}
+
+/** What passing the limit does to this bill. Empty when it does nothing. */
+export function billNote({ over, extra }) {
+  const charges = "AFA, retail charge and service tax";
+  if (extra) return `${charges} ${extra > 0 ? "add" : "take off"} ${money(Math.abs(extra))}.`;
+  return over ? "" : `${charges} are RM0 up to the limit.`;
+}
+
+const HOUR = 3600000;
+export const isOld = (updated, now) => now - new Date(updated) > HOUR;
+
+/** `updated` carries Home Assistant's offset, so its own date and time are the ones to show. */
+export function lastUpdated(updated, now, timeZone) {
+  const today = new Intl.DateTimeFormat("en-CA", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(now);
+  const [hour, minute] = updated.slice(11, 16).split(":");
+  const time = `${hour % 12 || 12}:${minute} ${hour < 12 ? "AM" : "PM"}`;
+  return `Last updated ${updated.slice(0, 10) === today ? "today" : `on ${dateText(updated)}`} at ${time}`;
 }
 
 /** When the red breathes: at first sight above the limit and when the limit is passed, never on an update. */
