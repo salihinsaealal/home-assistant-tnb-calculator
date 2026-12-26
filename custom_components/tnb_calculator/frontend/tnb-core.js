@@ -208,6 +208,25 @@ export function afaText(data) {
   return { value: fixed(rate), line: lines[source] ?? "", own };
 }
 
+/** A typed AFA rate as { value }, or { problem } in words. */
+function readRate(text) {
+  // Phones type a long minus, and a comma can be the decimal sign.
+  const typed = text.trim().replace(/^[\u2212\u2013]/, "-").replace(",", ".");
+  if (!typed) return { problem: "Type a rate first, e.g. 0.0379." };
+  if (!/^[+-]?(\d+\.?\d*|\.\d+)$/.test(typed)) return { problem: "This is not a number. Type a rate like 0.0379." };
+  const value = Number(typed) + 0; // Without the minus of -0.
+  if (Math.abs(value) > 1) return { problem: "The rate must be from -1 to 1. It is in RM per kWh, so 3.79 sen is 0.0379." };
+  // Not rounded: the rate that is sent is the one that was typed.
+  if (/\.\d{4}\d*[1-9]/.test(typed)) return { problem: "Use at most 4 decimals, e.g. 0.0379." };
+  return { value };
+}
+
+/** The AFA rate in a typed text, in RM per kWh, or null. */
+export const parseRate = (text) => readRate(text).value ?? null;
+
+/** Why a typed text is not a rate, or "". */
+export const rateProblem = (text) => readRate(text).problem ?? "";
+
 /** The bill, line by line. `kind` is "charge", "rebate", "credit", or "extra" for what passing the limit costs. */
 export function billRows(data) {
   const bill = data.bill;
@@ -232,6 +251,80 @@ export function billNote({ over, extra }) {
   const charges = "AFA, retail charge and service tax";
   if (extra) return `${charges} ${extra > 0 ? "add" : "take off"} ${money(Math.abs(extra))}.`;
   return over ? "" : `${charges} are RM0 up to the limit.`;
+}
+
+// ---- history ----
+
+const DAY = 86400000;
+
+/** The date of a moment in Home Assistant's time zone. */
+export const dayOf = (date, timeZone) => local(date, timeZone).date;
+
+/** The daily rows of one entity's statistics as { "2026-12-15": kWh }. Days without a number are left out. */
+export function dailyKwh(rows, timeZone) {
+  const days = {};
+  for (const { start, change } of rows ?? []) {
+    // Less than nothing is not usage: the meter was corrected or replaced. A tiny bit below is rounding.
+    if (known(change) && change > -0.001) days[dayOf(new Date(start), timeZone)] = Math.max(0, change);
+  }
+  return days;
+}
+
+/** The last `days` days up to `today`. `statistics` holds dailyKwh() of import and export; null is unknown. */
+export function dailyBars(statistics, days, today) {
+  const last = Date.parse(today); // Midnight UTC, where every day has 24 hours.
+  return Array.from({ length: days }, (_, i) => {
+    const day = new Date(last - (days - 1 - i) * DAY).toISOString().slice(0, 10);
+    return { day, import: statistics.import?.[day] ?? null, export: statistics.export?.[day] ?? null };
+  });
+}
+
+/** Energy with its unit. A little is not nothing. */
+export function energyText(kwh) {
+  if (!known(kwh)) return "not known";
+  return kwh > 0 && kwh < 0.05 ? "less than 0.1 kWh" : `${kwhText(kwh)} kWh`;
+}
+
+/** The name of a day. `open`: its numbers were asked for before it was over. */
+export const dayName = (day, today, open) => (day === today ? "Today" : dateText(day)) + (open ? ", so far" : "");
+
+export const AFTER_GAP = "This may include the days before it that have no data.";
+
+/** A day in words. `after`: the days just before it have no data. */
+export function dayText(bar, { today, open, exports, after }) {
+  // Nothing is known, so there is nothing "so far" either.
+  if (bar.import === null && (bar.export === null || !exports)) return `${dayName(bar.day, today, false)}: no data`;
+  const side = (kwh, way) => (kwh === null ? `${way} not known` : `${energyText(kwh)} ${way}`);
+  const parts = [side(bar.import, "from TNB"), ...(exports ? [side(bar.export, "to TNB")] : [])];
+  return `${dayName(bar.day, today, open)}: ${parts.join(", ")}${after ? `. ${AFTER_GAP}` : ""}`;
+}
+
+/** The period of a past bill, with the year when it is not this one. */
+export function billPeriod({ key, start, end }, updated) {
+  const year = (iso) => (iso.slice(0, 4) === updated.slice(0, 4) ? "" : ` ${iso.slice(0, 4)}`);
+  const month = (iso) => MONTHS[Number(iso.slice(5, 7)) - 1];
+  if (!start || !end) {
+    // Entries of 4.5.0 have no dates, only the month or the day they start.
+    if (!/^\d{4}-(0[1-9]|1[0-2])(-\d{2})?$/.test(key)) return key;
+    return key.length === 7 ? month(key) + year(key) : `From ${dateText(key)}${year(key)}`;
+  }
+  const same = start.slice(0, 7) === end.slice(0, 7), next = new Date(Date.parse(end) + DAY).toISOString();
+  if (same && start.endsWith("-01") && next.slice(8, 10) === "01") return month(start) + year(start);
+  const short = (iso) => `${Number(iso.slice(8, 10))} ${month(iso).slice(0, 3)}`;
+  return `${same ? Number(start.slice(8, 10)) : short(start)} to ${short(end)}${year(end)}`;
+}
+
+/** The energy of a past bill, as far as it is known. */
+export function billEnergy({ kwh, export_kwh: out }, exports) {
+  const way = (word) => (exports ? ` ${word}` : ""); // Without an export sensor there is only one way.
+  return [known(kwh) && energyText(kwh) + way("in"), exports && known(out) && energyText(out) + way("out")].filter(Boolean).join(", ");
+}
+
+/** A round number at or above a value, for the top of a chart. At least 1. */
+export function niceTop(value) {
+  if (value <= 1) return 1;
+  const unit = 10 ** Math.floor(Math.log10(value));
+  return [1, 1.5, 2, 3, 4, 5, 6, 8, 10].map((n) => n * unit).find((n) => n >= value) ?? 10 * unit;
 }
 
 const HOUR = 3600000;

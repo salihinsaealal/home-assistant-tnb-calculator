@@ -237,6 +237,9 @@ export class TnbCard extends HTMLElement {
   /** Write the data. `ctx` is { data, settings, entities, states, now, zone }. */
   fill() {}
 
+  /** The card's markup was just put in place, before fill(). The place to listen to its buttons. */
+  built() {}
+
   /** The entities whose live states fill() uses. */
   live() {
     return [];
@@ -355,6 +358,7 @@ export class TnbCard extends HTMLElement {
     this.#shown = kind;
     const { css, title } = this.constructor;
     this.shadowRoot.innerHTML = `<style>${CSS}${css}</style><ha-card role="group" aria-label="${title}">${markup}<div class="edge"></div></ha-card>`;
+    if (kind === "card") this.built();
   }
 
   #write({ title, data, settings, entities }, now, hass) {
@@ -662,6 +666,451 @@ class RatesCard extends TnbCard {
   }
 }
 
+// ---- the AFA rate ----
+
+const PATIENCE = 10000; // How long an accepted action may take to show up in the data.
+const missing = (name, what) => `${what} the entity "${name}", which is turned off or removed.`;
+
+class AfaRateCard extends TnbCard {
+  static title = "AFA rate";
+  static size = 6;
+  // No inputmode: the number keyboard of an iPhone has no minus, which a rebate needs.
+  static content = `
+    <div><p class="rate"><b data-t="rate"></b> <span class="sub" data-t="unit"></span></p><p class="sub" data-t="line"></p></div>
+    <form novalidate data-t="form"><label for="rate">Your own rate, in RM per kWh</label>
+      <div class="act"><input id="rate" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done"
+        placeholder="0.0379" aria-describedby="told hint"/><button type="submit" class="pill">Use this rate</button></div>
+      <p class="sub" id="hint">It applies to the whole of this cycle, and stays until you remove it.</p></form>
+    <button type="button" class="pill" data-t="back" hidden>Use TNB's rate</button>
+    <p id="told" class="told" role="status" tabindex="-1" data-t="told"></p>
+    <p class="sub" data-t="missing" hidden></p>`;
+  static css = `
+    .rate { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+    .rate b { font-size: 34px; font-weight: 700; line-height: 1.1; }
+    form { display: flex; flex-direction: column; gap: 6px; }
+    .act { display: flex; flex-wrap: wrap; gap: 8px; }
+    input, .pill {
+      box-sizing: border-box; min-height: 44px; font: inherit; color: inherit; background: none;
+      border: 1px solid var(--secondary-text-color);
+    }
+    /* At 16 px an iPhone does not zoom in on it. */
+    input { flex: 1 1 110px; min-width: 0; max-width: 220px; padding: 0 12px; border-radius: 10px; font-size: 16px; }
+    input::placeholder { color: var(--secondary-text-color); opacity: .7; }
+    input[aria-invalid="true"] { border-color: var(--red); }
+    .pill { align-self: flex-start; padding: 0 16px; border-radius: 22px; font-weight: 600; white-space: nowrap; cursor: pointer; }
+    .pill[aria-disabled="true"] { opacity: .5; cursor: default; }
+    input:focus-visible, .pill:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+    .told { font-weight: 600; overflow-wrap: anywhere; outline: none; }
+    .told:empty { margin-top: -14px; }
+    .told.bad { color: var(--red); }
+  `;
+
+  #typed = "";
+  #told = { words: "", wrong: "" }; // `wrong`: "typed" or "refused".
+  #entities = {};
+  #afa = null;
+  // The last action: `arrived` tells whether the data shows it. "sending", then "sent", "late" or "done".
+  #job = null;
+
+  built() {
+    const root = this.shadowRoot, input = root.querySelector("input");
+    // Only a reload of the integration puts new markup in place. An ordinary update never touches the field.
+    input.value = this.#typed;
+    input.addEventListener("input", () => {
+      this.#typed = input.value;
+      if (this.#busy) return;
+      this.#job = null; // What the last action did is no longer the subject.
+      this.#tell("");
+    });
+    // Also the Enter key.
+    root.querySelector("form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      this.#use();
+    });
+    root.querySelector('[data-t="back"]').addEventListener("click", () => this.#back());
+  }
+
+  fill({ data, entities }) {
+    const { value, line, own } = core.afaText(data);
+    this.#entities = entities;
+    this.#afa = data.afa;
+    this.write("rate", value);
+    this.write("unit", `RM per kWh${data.afa.rate < 0 ? ", a rebate" : ""}`);
+    this.write("line", line);
+    this.shadowRoot.querySelector("form").hidden = !entities.afa_rate;
+    this.write("missing", [
+      !entities.afa_rate && missing("AFA Rate", "To set your own rate here, the card needs"),
+      own && !entities.use_tnb_afa_rate && missing("Use TNB's AFA Rate", "To go back to TNB's rate here, the card needs"),
+    ].filter(Boolean).join(" "));
+    this.#follow();
+    const back = this.shadowRoot.querySelector('[data-t="back"]'), gone = !own || !entities.use_tnb_afa_rate;
+    // The focus must not get lost with the button.
+    if (gone && this.shadowRoot.activeElement === back) this.shadowRoot.querySelector('[data-t="told"]').focus();
+    back.hidden = gone;
+  }
+
+  #use() {
+    const rate = core.parseRate(this.#typed);
+    if (rate === null) return this.#tell(core.rateProblem(this.#typed), "typed");
+    return this.#run("number", "set_value", { value: rate }, this.#entities.afa_rate, "AFA Rate", {
+      arrived: (afa) => afa.source === "manual" && Math.abs(afa.rate - rate) < 0.00005,
+      saving: `Saving ${rate.toFixed(4)} RM per kWh…`, done: "Saved.",
+    });
+  }
+
+  #back() {
+    this.#run("button", "press", {}, this.#entities.use_tnb_afa_rate, "Use TNB's AFA Rate", {
+      arrived: (afa) => afa.source !== "manual", saving: "Removing your own rate…", done: "Your own rate is removed.",
+    });
+  }
+
+  get #busy() {
+    return this.#job?.at === "sending" || this.#job?.at === "sent";
+  }
+
+  async #run(domain, service, data, entity, name, job) {
+    if (this.#busy || !entity) return;
+    const state = this.hass.states[entity]?.state;
+    // Home Assistant leaves such an entity out without an error.
+    if (state === undefined || state === "unavailable") {
+      this.#tell(`The entity "${name}" is not available right now. Try again later.`, "refused");
+      return;
+    }
+    this.#job = job;
+    job.at = "sending";
+    this.#tell(job.saving);
+    try {
+      // Without Home Assistant's own message at the bottom of the page: the card says it.
+      await this.hass.callService(domain, service, data, { entity_id: entity }, false);
+    } catch (error) {
+      this.#job = null;
+      const reason = error?.message ?? error?.error?.message ?? "no reason given";
+      this.#tell(`Home Assistant did not confirm this: ${reason}`, "refused");
+      return;
+    }
+    job.at = "sent";
+    this.#follow();
+    if (job.at !== "sent") return;
+    setTimeout(() => {
+      if (job.at !== "sent") return;
+      job.at = "late";
+      if (this.#job === job) this.#tell("Home Assistant accepted this, but the change is not here yet.");
+    }, PATIENCE);
+  }
+
+  /** See whether the last action has arrived in the data, or was undone since. */
+  #follow() {
+    const job = this.#job;
+    if (job && job.at !== "sending") {
+      const arrived = job.arrived(this.#afa);
+      if (arrived && job.at !== "done") {
+        job.at = "done";
+        this.#told = { words: job.done, wrong: "" };
+      } else if (!arrived && job.at === "done") {
+        this.#job = null;
+        this.#told = { words: "", wrong: "" };
+      }
+    }
+    this.#tell(this.#told.words, this.#told.wrong);
+  }
+
+  #tell(words, wrong = "") {
+    this.#told = { words, wrong };
+    const root = this.shadowRoot, node = root.querySelector('[data-t="told"]');
+    if (!node) return; // In a reload. fill() says it later.
+    // Never hidden: screen readers only read out changes in what was there before.
+    if (node.textContent !== words) node.textContent = words;
+    node.classList.toggle("bad", wrong !== "");
+    root.querySelector("input").setAttribute("aria-invalid", wrong === "typed");
+    // Not `disabled`, which would take the focus away.
+    for (const button of root.querySelectorAll(".pill")) button.setAttribute("aria-disabled", this.#busy);
+  }
+}
+
+// ---- history ----
+
+const HOUR = 60 * MINUTE;
+const DAYS = 30;
+
+/** The energy of each day from Home Assistant's statistics, asked for once an hour for all cards together. */
+export class DailyEnergy {
+  #kept = new Map();
+
+  /** A promise of { day, import, export }, or of null when it did not work. `day` is the day it was asked. */
+  get(hass, { imports, exports }, zone) {
+    const ids = [imports, exports].filter(Boolean), key = ids.join(), kept = this.#kept.get(key);
+    if (kept && Date.now() - kept.at < HOUR) return kept.answer;
+    const answer = this.#ask(hass, ids).then((rows) => ({
+      day: core.dayOf(new Date(), zone),
+      import: core.dailyKwh(rows[imports], zone), export: exports ? core.dailyKwh(rows[exports], zone) : null,
+    })).catch(() => null);
+    this.#kept.set(key, { at: Date.now(), answer });
+    return answer;
+  }
+
+  async #ask(hass, ids) {
+    return hass.callWS({
+      // Home Assistant goes back to the start of that day.
+      type: "recorder/statistics_during_period", start_time: new Date(Date.now() - DAYS * 24 * HOUR).toISOString(),
+      statistic_ids: ids, period: "day", types: ["change"], units: { energy: "kWh" },
+    });
+  }
+}
+
+const DAILY = new DailyEnergy();
+const BILL = `<div class="bill"><div class="row"><dt></dt><dd class="used sub"></dd><dd class="cost"></dd></div>
+  <svg class="line own" aria-hidden="true"><rect class="ours" height="8" rx="3"/></svg>
+  <div class="row theirs"><dt class="sub">TNB's bill</dt><dd class="cost"></dd></div>
+  <svg class="line theirs" aria-hidden="true"><rect class="tnb" height="8" rx="3"/></svg></div>`;
+const PLOT = 130; // Its height in px.
+const SLOT = 100 / DAYS;
+
+class HistoryCard extends TnbCard {
+  static title = "History";
+  static size = 14;
+  static content = `<div class="parts">
+    <section><p class="head" data-t="head" hidden></p><p class="sub" data-t="none" hidden></p><dl class="bills"></dl></section>
+    <section class="daily" hidden><p class="head">Last ${DAYS} days</p><p class="sub" data-t="why" hidden></p>
+      <div class="chart" hidden>
+        <p class="day" data-t="day"></p>
+        <p class="keys"><span><i class="in"></i>From TNB <b data-t="in"></b></span> <span class="exports"><i class="out"></i>To TNB <b data-t="out"></b></span></p>
+        <p class="tick sub" data-t="top"></p>
+        <div class="plot" role="slider" tabindex="0" aria-label="Energy of each day" aria-valuemin="1" aria-valuemax="${DAYS}">
+          <svg aria-hidden="true" height="${PLOT}"><rect class="picked" y="0" height="${PLOT}" width="${SLOT}%"/><g class="days"></g>
+            <line class="zero" x1="0" x2="100%"/></svg></div>
+        <p class="tick sub exports" data-t="bottom"></p>
+        <div class="row sub"><span data-t="first"></span><span>Today</span></div>
+        <p class="sub" data-t="gap" hidden></p>
+        <details><summary>All days in words</summary><ul></ul></details>
+      </div></section></div>`;
+  /* Bar colours checked with the dataviz palette checker on both surfaces, also for colour blindness. */
+  static css = `
+    ha-card { --in: #257de0; --out: #c98500; --theirs: #00937c; }
+    ha-card.dark { --in: #338ced; --out: #d28e05; --theirs: #00a888; }
+    .parts { display: grid; gap: 24px; }
+    section { min-width: 0; }
+    @container (min-width: 700px) { .parts { grid-template-columns: 1fr 1fr; gap: 32px; } }
+    .head { font-weight: 600; margin-bottom: 8px; }
+    .bills { display: flex; flex-direction: column; gap: 14px; }
+    .bill .row { flex-wrap: wrap; gap: 0 8px; }
+    .bill dt:not(.sub), .cost { font-weight: 600; }
+    .used { flex: 1; }
+    .cost { margin-left: auto; }
+    @container (max-width: 340px) { .used { flex: 1 0 100%; order: 1; } }
+    @container (max-width: 250px) { .bills { font-size: 13px; } }
+    .line { display: block; width: 100%; height: 8px; margin-top: 3px; border-radius: 3px; background: var(--track); }
+    .theirs { margin-top: 3px; }
+    .ours, .in { fill: var(--in); background: var(--in); }
+    .tnb { fill: var(--theirs); }
+    .out { fill: var(--out); background: var(--out); }
+    .day { font-size: 16px; font-weight: 600; }
+    .keys { display: flex; flex-wrap: wrap; gap: 0 16px; }
+    .keys i { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 2px; }
+    .tick { font-size: 12px; }
+    .plot { cursor: pointer; touch-action: pan-y; border-radius: 4px; }
+    .plot:focus-visible, summary:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+    .plot svg { display: block; width: 100%; border-top: 1px solid var(--track); }
+    .picked { fill: var(--track); }
+    .zero { stroke: var(--secondary-text-color); stroke-width: 1; }
+    /* Not finished: an outline with a light filling. */
+    .open { fill-opacity: .35; stroke-width: 1.5; }
+    .in.open { stroke: var(--in); }
+    .out.open { stroke: var(--out); }
+    details { margin-bottom: -10px; }
+    summary { padding: 10px 0; cursor: pointer; }
+    ul { margin: 0; padding-left: 18px; }
+  `;
+
+  daily = DAILY;
+  #ctx = null;
+  #key = "";
+  #asked; // The promise that `#answer` comes from.
+  #answer; // Undefined until there is one, and null when it did not work.
+  #picked = null; // The day to read, or null for the last one.
+  #bars = [];
+
+  built() {
+    const plot = this.shadowRoot.querySelector(".plot");
+    const point = ({ clientX }) => {
+      const { left, width } = plot.getBoundingClientRect();
+      if (width) this.#pick(Math.floor((clientX - left) / width * DAYS));
+    };
+    // By touch too: a tap anywhere picks the day at that place, however thin its bar is.
+    plot.addEventListener("pointermove", point);
+    plot.addEventListener("pointerdown", point);
+    plot.addEventListener("keydown", (event) => {
+      const at = this.#index();
+      const to = {
+        ArrowLeft: at - 1, ArrowDown: at - 1, ArrowRight: at + 1, ArrowUp: at + 1, PageDown: at - 7, PageUp: at + 7, Home: 0, End: DAYS - 1,
+      }[event.key];
+      if (to === undefined) return;
+      event.preventDefault();
+      this.#pick(to);
+    });
+  }
+
+  fill(ctx) {
+    this.#ctx = ctx;
+    this.#bills(ctx.data);
+    this.looked();
+    this.#days();
+  }
+
+  /** Ask for the daily numbers, but only for someone who can see them. */
+  looked() {
+    if (!this.#ctx) return;
+    const { data, entities, zone } = this.#ctx;
+    const ids = { imports: entities.import_energy, exports: data.export ? entities.export_energy : undefined }, key = JSON.stringify(ids);
+    if (key !== this.#key) this.#asked = this.#answer = undefined; // Those were the numbers of other entities, maybe of another home.
+    this.#key = key;
+    if (!this.visible || !ids.imports || this.hass.connected === false) return;
+    const asked = this.daily.get(this.hass, ids, zone);
+    if (asked === this.#asked) return;
+    this.#asked = asked;
+    asked.then((answer) => {
+      if (asked !== this.#asked) return;
+      this.#answer = answer;
+      this.#days();
+    });
+  }
+
+  #bills({ history, cycle, updated, export: exports }) {
+    const count = history.length, root = this.shadowRoot;
+    this.write("head", count ? `Last ${count > 1 ? `${count} bills` : "bill"}, as calculated here` : "");
+    this.write("none", count ? "" : `Your first bill appears after ${core.dateText(cycle.end)}.`);
+    const most = Math.max(0, ...history.flatMap((bill) => [bill.cost, bill.actual_cost]));
+    const draw = (rect, value) => rect.setAttribute("width", `${most && value ? round(value / most * 100) : 0}%`);
+    this.list(root.querySelector(".bills"), BILL, history, (node, bill) => {
+      const [ours, theirs] = node.querySelectorAll(".cost"), known = bill.actual_cost !== null;
+      node.querySelector("dt").textContent = core.billPeriod(bill, updated);
+      node.querySelector(".used").textContent = core.billEnergy(bill, exports);
+      // No line at all for an unknown bill, and an empty one for RM0.00.
+      node.querySelector(".own").toggleAttribute("hidden", bill.cost === null);
+      ours.textContent = core.money(bill.cost);
+      draw(node.querySelector(".ours"), bill.cost);
+      theirs.textContent = known ? core.money(bill.actual_cost) : "";
+      draw(node.querySelector(".tnb"), bill.actual_cost);
+      for (const part of node.querySelectorAll(".theirs")) part.toggleAttribute("hidden", !known);
+    });
+  }
+
+  #index() {
+    const at = this.#bars.findIndex((bar) => bar.day === this.#picked);
+    return at < 0 ? DAYS - 1 : at;
+  }
+
+  #pick(index) {
+    if (!this.#bars.length) return;
+    const { day } = this.#bars[Math.min(DAYS - 1, Math.max(0, index))];
+    if (day === this.#picked) return;
+    this.#picked = day;
+    this.#read();
+  }
+
+  /** The bars of the last days. */
+  #days() {
+    const root = this.shadowRoot, chart = root.querySelector(".chart"), { data, entities, now, zone } = this.#ctx;
+    if (!chart) return; // In a reload. fill() draws it later.
+    const answer = entities.import_energy ? this.#answer : undefined;
+    const some = answer && [answer.import, answer.export].some((days) => days && Object.keys(days).length);
+    const lost = data.export && !entities.export_energy;
+    let why = "";
+    if (!entities.import_energy) why = missing("Import Energy", "The energy of each day needs");
+    else if (answer === null) why = "Daily energy is not available right now.";
+    else if (answer && !some) why = "No daily energy is recorded.";
+    else if (some && lost) why = missing("Export Energy", "The energy to TNB of each day needs");
+    this.write("why", why);
+    root.querySelector(".daily").hidden = !some && !why;
+    chart.hidden = !some;
+    this.#bars = some ? core.dailyBars(answer, DAYS, core.dayOf(now, zone)) : [];
+    if (!some) return;
+
+    const out = data.export && !lost, most = (side) => core.niceTop(Math.max(0, ...this.#bars.map((bar) => bar[side])));
+    const top = most("import"), bottom = out ? most("export") : 0, scale = PLOT / (top + bottom), zero = top * scale;
+    // Even a little is drawn, so that only a day without data is empty.
+    const size = (kwh) => (kwh === null ? 0 : Math.max(2, kwh * scale));
+    this.list(root.querySelector(".days"), '<g><rect class="in" rx="1.5"/><rect class="out" rx="1.5"/></g>', this.#bars, (node, bar) => {
+      const [up, down] = node.children, high = size(bar.import), open = bar.day >= answer.day;
+      const place = { x: `${round2((this.#bars.indexOf(bar) + 0.15) * SLOT)}%`, width: `${round2(0.7 * SLOT)}%` };
+      const set = (rect, more) => {
+        for (const [key, value] of Object.entries({ ...place, ...more })) rect.setAttribute(key, value);
+        rect.classList.toggle("open", open);
+      };
+      set(up, { y: round2(zero - high), height: round2(high) });
+      set(down, { y: round2(zero), height: out ? round2(size(bar.export)) : 0 });
+    });
+    const line = root.querySelector(".zero");
+    for (const key of ["y1", "y2"]) line.setAttribute(key, round2(Math.min(PLOT - 0.5, zero)));
+    for (const node of root.querySelectorAll(".exports")) node.hidden = !out;
+    this.write("top", `${top} kWh`);
+    if (out) this.write("bottom", `${bottom} kWh`);
+    this.write("first", core.dateText(this.#bars[0].day));
+    // The newest first, as the bills.
+    this.list(root.querySelector("ul"), "<li></li>", this.#bars.map((_, i) => this.#words(i)).reverse(), (node, words) => {
+      node.textContent = words;
+    });
+    this.#read();
+  }
+
+  /** What dayText() needs to know about a day besides its numbers. */
+  #about(index) {
+    const { data, entities, now, zone } = this.#ctx, bars = this.#bars, { day } = bars[index];
+    return {
+      today: core.dayOf(now, zone), open: day >= this.#answer.day, exports: data.export && Boolean(entities.export_energy),
+      after: bars[index].import !== null && index > 0 && bars[index - 1].import === null && bars.slice(0, index).some((bar) => bar.import !== null),
+    };
+  }
+
+  #words(index) {
+    return core.dayText(this.#bars[index], this.#about(index));
+  }
+
+  /** The picked day in numbers over the bars, and for screen readers. */
+  #read() {
+    const root = this.shadowRoot, index = this.#index(), bar = this.#bars[index], about = this.#about(index);
+    this.write("day", core.dayName(bar.day, about.today, about.open));
+    this.write("in", core.energyText(bar.import));
+    this.write("out", core.energyText(bar.export));
+    this.write("gap", about.after ? core.AFTER_GAP : "");
+    root.querySelector(".picked").setAttribute("x", `${round2(index * SLOT)}%`);
+    const plot = root.querySelector(".plot");
+    plot.setAttribute("aria-valuenow", index + 1);
+    plot.setAttribute("aria-valuetext", this.#words(index));
+  }
+}
+
+const round2 = (value) => Math.round(value * 100) / 100;
+
+// ---- solar ----
+
+class SolarCard extends TnbCard {
+  static title = "Solar";
+  static size = 5;
+  static hiddenWords = "This card needs an export sensor. Without it, the card is hidden on the dashboard.";
+  static content = `<p class="sent"><b data-t="sent"></b> <span data-t="since"></span></p>
+    <dl class="facts"><div class="row"><dt>Credit on this bill</dt><dd data-t="credit"></dd></div>
+      <div class="row"><dt>NEM balance</dt><dd data-t="balance"></dd></div></dl>
+    <p class="sub">The NEM balance is the credit left over after your past bills and this one.</p>`;
+  static css = `
+    .sent b { display: block; font-size: 34px; font-weight: 700; line-height: 1.1; color: var(--gold); }
+    .facts { display: flex; flex-direction: column; gap: 6px; font-size: 15px; }
+    .facts dd { font-weight: 600; white-space: nowrap; }
+  `;
+
+  shows(data) {
+    return data.export;
+  }
+
+  fill({ data }) {
+    this.write("side", core.cycleText(data.cycle));
+    this.write("sent", core.energyText(data.nem.exported));
+    this.write("since", `sent to TNB since ${core.dateText(data.cycle.start)}`);
+    // On the bill it is a line below zero. Here the name says that it is a credit.
+    this.write("credit", core.money(0 - data.bill.solar_credit));
+    this.write("balance", core.energyText(data.nem.balance));
+  }
+}
+
 // ---- the editor ----
 
 const LABELS = { entry: "Home to show", motion: "Motion" };
@@ -757,5 +1206,8 @@ define("tnb-home-card", HomeCard, "house", "Your home with its power flow, the m
 define("tnb-afa-card", AfaCard, "AFA limit", "Usage against the AFA limit, and what happens above it.");
 define("tnb-bill-card", BillCard, "bill so far", "The bill of this cycle, line by line.");
 define("tnb-rates-card", RatesCard, "today's rates", "Today's peak and off-peak hours, and now. For the Time of Use tariff.");
+define("tnb-afa-rate-card", AfaRateCard, "AFA rate", "The AFA rate and where it comes from, with a field for your own.");
+define("tnb-history-card", HistoryCard, "history", "Your last 12 bills, and the energy of each of the last 30 days.");
+define("tnb-solar-card", SolarCard, "solar", "Energy sent to TNB, the credit on this bill and the NEM balance. For homes with an export sensor.");
 
 console.info("TNB Calculator cards");
