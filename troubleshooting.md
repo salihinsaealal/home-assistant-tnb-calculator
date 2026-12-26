@@ -68,7 +68,52 @@ The integration reads your meter every 5 minutes and checks each rise.
 - Check which tariff you are on: ToU is used when a Calendarific API key is set, otherwise the general (non-ToU) tariff
 - Check that your meter reports in kWh, Wh or MWh
 - Check that the billing start day and the AFA Threshold match your bill
-- If you set your own AFA rate, keep the Auto Fetch Tariffs switch off. Turn it off before you set the rate, because turning it off clears the rate
+- Check the AFA rate, see [Wrong AFA Rate](#wrong-afa-rate)
+
+### Wrong AFA Rate
+Look at `number.tnb_calculator_afa_rate`. Its `source` attribute says where the rate comes from:
+
+| `source` | Meaning | To stop using it |
+|---|---|---|
+| `manual` | Your own rate. It stays until you remove it, also in a new month | Press **Use TNB's AFA Rate** |
+| `webhook` | Sent to the integration's webhook | Stop what sends it, then run `reset_tariff_rates` |
+| `link` | From your link, or from a URL given to `fetch_afa_rate` or `fetch_all_rates` | Stop any automation that fetches, then clear the **AFA API URL** field. If it is empty already, run `reset_tariff_rates` |
+| `tnb` | TNB's rate, read once a day | |
+| `built_in` | TNB's rate as known when this version was released. TNB's file has not been read yet | |
+
+- **The rate changed after the update to 5.0:** A link saved in an older version now works, so its rate can replace TNB's. Look at the **AFA API URL** field. To use TNB's rate, clear it
+- **Your link does not work:** The `problem` attribute of `text.tnb_calculator_afa_api_url` says why. The last good rate stays, and the link is tried again after an hour
+- `reset_tariff_rates` clears everything at once: your own rate, the link and your AFA threshold. Type `RESET` in its confirm field
+
+## Dashboard Cards
+
+### "Custom element doesn't exist" or "Configuration error"
+- Reload the page in your browser (Ctrl+F5, or Cmd+Shift+R on a Mac). You may need this once after the update to 5.0. In the phone app, close the app completely and open it again
+- Check that you installed 5.0 or newer and restarted Home Assistant
+- Look for "Could not load the TNB Calculator dashboard cards" in the logs
+
+### A Card Is Missing
+- **Today's rates** is only shown with Time of Use, so with a Calendarific API key
+- **Solar** is only shown with an export sensor
+- While you edit the dashboard, both are visible and say why they are hidden
+
+### No Moving Dots or Watts on the House
+- Choose the **Grid power sensor** in Configure > **Dashboard cards**. It must report W or kW
+- If the house says "Selling to TNB" or "Sending out" while you buy, turn on **Grid power is negative when buying**
+- If you have solar, choose the **Solar power sensor** too. The home's use needs both
+
+### No Peak Colours or Festive Decorations
+- Both need Time of Use, so a Calendarific API key
+- There are decorations for Hari Raya, Chinese New Year, Deepavali, Merdeka and Malaysia Day
+
+### The Card Is Pale and Says "Last updated"
+- TNB Calculator has not updated for more than an hour. Check it under Settings > Devices & services, and look at the logs
+
+### Too Much Movement
+- Turn off **Motion** in the card's settings. The cards also follow the "reduce motion" setting of your device
+
+### An Automation Stopped Working After the Update to 5.0
+- If it targets the whole **TNB Calculator** device, it now reaches only the entities that are still on that device. Choose the new device, or better, choose the entity itself. Entity IDs have not changed
 
 ### ToU Specific Issues
 
@@ -127,6 +172,7 @@ logger:
 - "Error updating TNB data" - Check your energy sensors
 - "Failed to fetch holidays" or "Error fetching holidays" - Check API key and internet
 - "Validation warning" - Check the sensor named in the message
+- "Failed to fetch AFA rate from API" - Your own link or server did not answer with a usable rate. The rest of the message says why
 - "The import meter jumped from ... is set aside" (or "export meter") - See Settings > Repairs
 - "The import meter was reset from ..." (or "export meter") - A lower reading was accepted as a meter reset (shown when info or debug logging is on)
 - "Calendarific API key is invalid" (in the setup or Configure form) - Get a new key from Calendarific

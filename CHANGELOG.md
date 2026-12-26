@@ -2,6 +2,67 @@
 
 All notable changes to TNB Calculator will be documented in this file.
 
+## [5.0.0] - 2026-12-26
+
+**New: an animated dashboard, your own AFA rate, and entities sorted into devices.** Bills are
+calculated as in 4.5.1. All entity IDs, their history and your totals stay.
+
+### Before you update
+- **Make a backup** of Home Assistant first. 5.0 comes out as a pre-release first.
+- **Coming from 4.5.0 or older?** Read the 4.5.1 notes below too. Your costs will change.
+- **Automations that target the whole TNB Calculator device** now reach only the entities that are
+  still on that device, because the others moved to new devices. Choose the new device in the
+  automation, or choose the entity itself. Automations that use entities are not affected.
+- **Did you ever use your own server for the AFA rate?** The link in the **AFA API URL** field now
+  works, so its rate can replace TNB's after the update. A URL that you once gave to
+  `fetch_afa_rate` can be in that field too. To see it, open the device **TNB Calculator Rates & AFA**.
+  To use TNB's rate, clear the field.
+- **Did you set the rate with `set_afa_rate`?** If that rate is in use when you update, it becomes
+  your own rate. It now stays until you remove it.
+- **Going back to 4.5.x later:** your totals stay. But if **Auto Fetch Tariffs** is on, 4.5.x loses
+  your own AFA rate and your link at its next fetch. The new cards do not work in 4.5.x.
+
+### Added
+- **Dashboard cards.** Seven cards come with the integration. You need nothing else from HACS:
+  - **House:** your home with day and night, the power flow, the meter and the bill so far. A flag
+    shows when you are close to the AFA limit or above it.
+  - **AFA limit**, **Bill so far**, **Today's rates**, **AFA rate**, **History** (last 12 bills and
+    last 30 days) and **Solar**.
+  - The rates card is only shown with Time of Use, and the solar card only with an export sensor.
+  - When you pass the AFA limit, the red light around the house runs for about 3 seconds and then
+    stops. The flag and a thin red border stay. You can turn off motion for each card.
+- **A ready dashboard:** `dashboards/tnb_calculator_cards.yaml`. Paste it once. The steps are in
+  [dashboards/README.md](dashboards/README.md). You may need to reload the page in your browser once
+  after the update.
+- **Settings for the cards:** in Configure, open **Dashboard cards** and choose your grid power
+  sensor, solar power sensor and weather. All are optional, and none of them changes your bill.
+  - For grid power, a positive number means buying from TNB. If your meter shows the opposite, turn
+    on **Grid power is negative when buying**.
+  - Peak colours and festive decorations need Time of Use, so a Calendarific API key.
+- **AFA Rate** (`number.tnb_calculator_afa_rate`): shows the rate in use. Type another one to use your
+  own. It applies to the whole of the present billing cycle and to later ones, also in a new month,
+  until you remove it. Closed cycles keep the rate they had.
+- **Use TNB's AFA Rate** (`button.tnb_calculator_use_tnb_afa_rate`): removes your own rate.
+
+### Changed
+- **Entities are sorted into devices:** TNB Calculator, Bill, Energy, Today, Solar, and Rates & AFA.
+  The new devices start in the same area as the old one.
+- **Your own AFA rate no longer needs Auto Fetch to be off.** The switch does not touch it.
+- **The first of these that exists is used as the AFA rate:**
+  1. your own rate
+  2. a rate from the webhook, or from a URL given to `fetch_afa_rate` or `fetch_all_rates`
+  3. the rate from your saved link (**AFA API URL**)
+  4. TNB's published rate
+  5. the rates built into this version
+- **`reset_tariff_rates`** now also clears your own AFA rate and your link. As before, it clears your
+  AFA threshold and needs `RESET` in its confirm field.
+- **No solar entities without solar:** new installs without an export sensor do not get them.
+  Existing installs keep the ones they have.
+
+### Fixed
+- **The AFA API URL field works.** The link is fetched when you save it and then once a week, also
+  with Auto Fetch on. If a fetch fails, the last rate stays, and the `problem` attribute says why.
+
 ## [4.5.1] - 2026-12-26
 
 **Your costs will change after this update, because the old ones were wrong.** Example for

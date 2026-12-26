@@ -222,18 +222,18 @@ adjust_export_energy_values:
 set_afa_rate:
   name: Set AFA Rate (Manual)
   description: |
-    Manually set the AFA (Automatic Fuel Adjustment) rate.
+    Use your own AFA (Automatic Fuel Adjustment) rate instead of TNB's.
     
-    🔄 Use this when you want to manually override the AFA rate without calling an API.
+    🔄 This does the same as typing a rate in the AFA Rate entity.
     
     💡 The AFA rate is applied to all usage of a billing cycle that is above the AFA threshold
     (800 kWh until 31 December 2026, see the AFA Threshold entity).
     
     📝 Note: You normally do not need this. TNB's monthly rates are built in and checked every day.
-    A rate you set is used for every month until you run `reset_tariff_rates`.
+    Your rate is used for the whole of the present billing cycle and for later ones, until you
+    remove it. Nothing else replaces it, also not the Auto Fetch Tariffs switch.
     
-    ⚠️ Turn the Auto Fetch Tariffs switch off BEFORE you set the rate (turning it off clears the
-    rate) and leave it off. With the switch on, TNB's rate takes over again.
+    ↩️ To remove it, press the button "Use TNB's AFA Rate". `reset_tariff_rates` removes it too.
     
     Example: afa_rate: 0.0891
   fields:
@@ -261,7 +261,10 @@ reset_tariff_rates:
     Reset ALL tariff rate overrides back to the defaults: TNB's AFA rate and limit, and the
     built-in values for the other rates.
     
-    This will clear any custom or API-fetched rates and revert to defaults.
+    This clears your own AFA rate, your AFA link (the AFA API URL entity), your AFA threshold,
+    and all rates from the webhook or an API.
+    
+    💡 To remove only your own AFA rate, press the button "Use TNB's AFA Rate" instead.
     
     **Default values after reset:**
     
@@ -301,10 +304,16 @@ fetch_afa_rate:
     Fetch only the AFA rate from the `/afa/simple` API endpoint.
     
     📡 You only need this for your own rate server. TNB's monthly rates are built in and checked
-    every day. A rate from your own server is used instead of them, until you run `reset_tariff_rates`.
+    every day. A rate from your own server is used instead of them.
     
-    ⚠️ Turn the Auto Fetch Tariffs switch off BEFORE you fetch (turning it off clears the rate)
-    and leave it off. With the switch on, TNB's rate takes over again.
+    🔗 Best way: save your link once in the AFA API URL entity. It is fetched at once and then every
+    week, and the Auto Fetch Tariffs switch does not replace its rate. Call this service without a
+    URL to fetch from that link now.
+    
+    ⚠️ The rate of another URL that you give here is used before the one of your saved link. It is
+    lost when you turn the Auto Fetch Tariffs switch on or off, and at each fetch while it is on.
+    
+    💡 Your own AFA rate, if you set one, is used before both.
     
     Expected API response format:
     ```json
@@ -323,7 +332,7 @@ fetch_afa_rate:
       description: |
         Override URL to fetch AFA from.
         Should point to `/afa/simple` endpoint.
-        Leave empty to use the configured default URL.
+        Leave empty to use the link saved in the AFA API URL entity. Without one, the call fails.
       required: false
       example: "http://192.168.1.100:8001/afa/simple"
       selector:
@@ -369,8 +378,9 @@ fetch_all_rates:
     }
     ```
     
-    ⚠️ To keep the AFA rate from your own server, turn the Auto Fetch Tariffs switch off BEFORE
-    you fetch (turning it off clears the rates) and leave it off.
+    ⚠️ To keep the rates from your own server, turn the Auto Fetch Tariffs switch off BEFORE
+    you fetch (turning it off clears them) and leave it off. Your own AFA rate and the link in the
+    AFA API URL entity are not affected by the switch.
     
     💡 Use `reset_tariff_rates` to go back to the defaults (TNB's AFA rate and limit, and the
     built-in values for the other rates).
@@ -379,8 +389,7 @@ fetch_all_rates:
       name: API URL (optional)
       description: |
         Override URL to fetch all rates from.
-        Should point to `/complete` endpoint.
-        Leave empty to use the configured default URL with `/complete` path.
+        Should point to `/complete` endpoint. Without a URL, the call fails.
       required: false
       example: "http://192.168.1.100:8001/complete"
       selector:

@@ -20,7 +20,21 @@ A Home Assistant integration to calculate your TNB (Tenaga Nasional Berhad) elec
 - **Holiday Detection**: Uses Calendarific API to identify Malaysian public holidays for accurate off-peak rates
 - **Persistent Storage**: Monthly data survives Home Assistant restarts, integration updates, and delete/re-add operations
 - **Smart Meter Reset Handling**: Automatically detects and handles daily/monthly meter resets
+- **Dashboard Included**: Animated cards for your home, bill, rates, history and solar, with nothing else to install
 - **Follows TNB's Calculator**: Bills are worked out the way TNB's own online calculator does it, for both ToU and non-ToU
+
+## What's New in v5.0.0
+
+### An animated dashboard, your own AFA rate, and tidy devices
+
+Bills are calculated as in v4.5.1. Your entity IDs, their history and your totals stay. v5.0.0 comes out as a pre-release first.
+
+- **New dashboard** — An animated house shows your power flow, your meter and how close you are to the AFA limit. More cards show the bill, today's rates, the AFA rate, your history and solar. The cards come with the integration.
+- **Your own AFA rate** — Type it in the new **AFA Rate** field. It stays until you press **Use TNB's AFA Rate**, also in a new month.
+- **Your AFA link works** — Save the address of your own rate server in **AFA API URL**.
+- **Devices** — Entities are sorted into TNB Calculator, Bill, Energy, Today, Solar, and Rates & AFA.
+
+**Before you update:** Make a backup. Coming from v4.5.0 or older, read the v4.5.1 notes below too, because your costs will change. Automations that target the whole TNB Calculator device now reach only the entities still on that device; choose the new device or the entity. A link saved earlier in **AFA API URL** now works, so its rate can replace TNB's; clear the field to use TNB's. If you go back to v4.5.x with **Auto Fetch Tariffs** on, your own rate and your link are lost at its next fetch.
 
 ## What's New in v4.5.1
 
@@ -72,20 +86,28 @@ A Home Assistant integration to calculate your TNB (Tenaga Nasional Berhad) elec
 - New service: `tnb_calculator.calibrate_monthly_cost` for actual bill storage.
 - Accurate daily peak/off-peak tracking with delta-based, boundary-aware splitting.
 
-### Dashboard Usage
-1. Install Bubble Card and ApexCharts Card (through HACS or manual resources) and add them under Settings -> Dashboards -> Resources.
-2. Copy `dashboards/tnb_calculator_dashboard.yaml` into your dashboard configuration.
-3. Either create a dedicated dashboard with the file content or merge its `views:` block with an existing dashboard.
-4. Adjust entity IDs only if you renamed the default sensors.
+## Dashboard
+
+The cards come with the integration. You need nothing else from HACS.
+
+1. After the update, reload the page in your browser once.
+2. Go to Settings > Dashboards, click **Add dashboard**, then **New dashboard from scratch**. Give it a name and open it.
+3. Click the pencil (**Edit dashboard**), then the three dots, then **Raw configuration editor**.
+4. Delete what is there and paste all of `tnb_calculator_cards.yaml`, from the `dashboards` folder on GitHub.
+5. Save, then close the editor.
+
+To show live power and weather on the house, go to Configure and open **Dashboard cards**. Peak colours and festive decorations need a Calendarific API key.
 
 ## Optional: Your Own AFA Rate Server
 
 You normally do not need this. TNB's Automatic Fuel Adjustment (AFA) rates are built in, and the integration checks TNB's public rate file every day.
 
-If you prefer your own server, first turn the **Auto Fetch Tariffs** switch off (turning it off clears any rate you set), then fetch from your server, and leave the switch off. Its rate is then used instead of TNB's until you run `reset_tariff_rates`:
+To use your own server, save its address in the **AFA API URL** field, on the device **TNB Calculator Rates & AFA**. Its rate is then used instead of TNB's. It is fetched at once and then every week, and the **Auto Fetch Tariffs** switch does not replace it. To go back to TNB's rate, clear the field.
+
+There are also:
 
 - **External scraper service** (FastAPI + Playwright) in `tnb-afa-scraper/`
-- **Automation blueprint** in `blueprints/automation/tnb_calculator/auto_update_afa_rate.yaml`
+- **Automation blueprint** in `blueprints/automation/tnb_calculator/auto_update_afa_rate.yaml`, if you want to choose the time of the fetch yourself
 
 ### External scraper (tnb-afa-scraper)
 
@@ -106,7 +128,7 @@ Example response:
 }
 ```
 
-Use the `afa_rate` field (can be negative for rebates) with the `tnb_calculator.fetch_afa_rate` service.
+The integration reads the `afa_rate` field, which is negative for a rebate. The link to save is `http://<your-server-ip>:8001/afa/simple`.
 
 ### Automation blueprint
 
@@ -123,7 +145,7 @@ Use the `afa_rate` field (can be negative for rebates) with the `tnb_calculator.
  - **Time of day**: e.g. `00:10:00`
  - **Day of month**: e.g. `1`
 
-The automation will call `tnb_calculator.fetch_afa_rate` monthly with the scraper URL and update the AFA rate automatically.
+The automation will call `tnb_calculator.fetch_afa_rate` monthly with the scraper URL and update the AFA rate automatically. Use the same address as in **AFA API URL**. The rate of another address is used before the one of your link, but **Auto Fetch Tariffs** replaces it.
 
 ## Configuration
 
@@ -160,6 +182,7 @@ After setup, these sensors will be created:
 ### Status & Automation
 - **Period Status**: Peak/Off-Peak indicator
 - **Usage Tier**: Billing tier, based on the AFA threshold (for example Below 800 kWh, 800-1500 kWh, Above 1500 kWh)
+- **AFA Rate**: The rate in use. It follows TNB, or you can set your own
 - **AFA Threshold**: The usage limit for AFA, the RM10 retail charge and service tax. It follows TNB, or you can set it
 - **Peak Period/Holiday Today**: Binary sensors for automations
 

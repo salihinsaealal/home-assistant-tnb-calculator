@@ -18,7 +18,30 @@ Supports both Time of Use (ToU) and non-ToU tariffs with accurate monthly billin
 
 ---
 
-## What's New in v4.5.1
+## What's New in v5.0.0
+
+### An animated dashboard, your own AFA rate, and tidy devices
+
+Bills are calculated as in v4.5.1. Your entity IDs, their history and your totals stay. v5.0.0 comes out as a pre-release first.
+
+- **New dashboard** — An animated house shows your power flow, your meter and how close you are to the AFA limit. More cards show the bill, today's rates, the AFA rate, your history and solar. The cards come with the integration. [Add the dashboard](#dashboard)
+- **Your own AFA rate** — Type it in the new **AFA Rate** field. It stays until you press **Use TNB's AFA Rate**. [How it works](#afa-rate-and-threshold)
+- **Your AFA link works** — Save the address of your own rate server in **AFA API URL**. It is fetched at once and then every week.
+- **Devices** — Entities are sorted into TNB Calculator, Bill, Energy, Today, Solar, and Rates & AFA.
+
+**Before you update:**
+
+- Make a backup of Home Assistant.
+- **Coming from v4.5.0 or older?** Read the v4.5.1 release notes below too. Your costs will change, because the old ones were wrong.
+- **Automations that target the whole TNB Calculator device** now reach only the entities still on that device. Choose the new device, or the entity itself. Automations that use entities are not affected.
+- **If you ever used your own rate server:** its link can still be saved in **AFA API URL**, on the device **TNB Calculator Rates & AFA**. It now works, so its rate can replace TNB's. To use TNB's rate, clear the field.
+- **If you set the rate with `set_afa_rate`** and it is in use when you update, it becomes your own rate and stays until you remove it.
+- **If you go back to v4.5.x** with **Auto Fetch Tariffs** on, your own AFA rate and your link are lost at its next fetch.
+
+All changes are in the [changelog](CHANGELOG.md).
+
+<details>
+ <summary><strong>v4.5.1 release notes</strong></summary>
 
 ### Correct bills, and recording that does not stop
 
@@ -42,10 +65,12 @@ So some bills go down and some go up. Closed months are not recalculated.
 
 - Home Assistant 2024.12 or newer is required.
 - Meters in Wh or MWh start counting again from the present reading. Correct old totals with `set_import_energy_values`.
-- An AFA rate that you set yourself, or fetch from your own server, wins over TNB's only while the **Auto Fetch Tariffs** switch is off. To keep your own rate, turn the switch off first (turning it off clears the rate), then set or fetch it. To follow TNB automatically, run `reset_tariff_rates`.
+- An AFA rate that you set yourself, or fetch from your own server, wins over TNB's only while the **Auto Fetch Tariffs** switch is off. To keep your own rate, turn the switch off first (turning it off clears the rate), then set or fetch it. Since v5.0.0 this is no longer needed for a rate you set, or for the link in **AFA API URL**. To follow TNB automatically, run `reset_tariff_rates`.
 - Solar credit has not been checked against a real solar bill.
 
 All changes are in the [changelog](CHANGELOG.md).
+
+</details>
 
 <details>
  <summary><strong>v4.5.0 release notes</strong></summary>
@@ -300,7 +325,8 @@ The AFA optimization sensors now use a **practical, rate-based approach** to hel
 - **Monthly Reset**: Automatically resets on your billing start day (the 1st, unless you change it) to match your TNB billing cycle
 - **Holiday Detection**: Uses Calendarific API to identify Malaysian public holidays for accurate off-peak rates
 - **Persistent Storage**: Monthly data survives Home Assistant restarts, integration updates, and delete/re-add operations
-- **Automatic AFA Rates**: Uses TNB's AFA rate for each month and checks for new ones every day
+- **Automatic AFA Rates**: Uses TNB's AFA rate for each month and checks for new ones every day. You can also set your own
+- **Dashboard Included**: Animated cards for your home, bill, rates, history and solar, with nothing else to install
 - **Smart Meter Reset Handling**: Automatically detects and handles daily/monthly meter resets
 - **Follows TNB's Calculator**: Bills are worked out the way TNB's own online calculator does it, for both ToU and non-ToU. Solar credit has not been checked against a real solar bill
 
@@ -382,10 +408,34 @@ The sensors show the new values at once.
 
 ### AFA Rate and Threshold
 
-You normally do not need these. TNB's monthly AFA rates and usage limit are used automatically.
+You normally do not need to do anything here. TNB's monthly AFA rates and usage limit are used automatically.
 
-- `tnb_calculator.set_afa_rate` - use your own AFA rate for every month, until you reset it. Turn the **Auto Fetch Tariffs** switch off **before** you set it (turning it off clears the rate) and leave it off, or TNB's rate takes over again
-- `tnb_calculator.reset_tariff_rates` - go back to TNB's rates and limit. This clears an AFA rate, fetched rates or an AFA threshold that you set
+**To use your own AFA rate:**
+
+1. Go to Settings > Devices & services > TNB Calculator and open the device **TNB Calculator Rates & AFA**
+2. Type the rate in **AFA Rate**, in RM per kWh. For example, 3.79 sen is `0.0379`. A rebate is a negative number, such as `-0.0499`
+
+The **AFA rate** card on the dashboard has the same field. The service `tnb_calculator.set_afa_rate` does the same from an automation.
+
+Your rate is used for the whole of the present billing cycle and for later ones. It stays until you remove it, also in a new month. The **Auto Fetch Tariffs** switch does not change it. Closed cycles keep the rate they had.
+
+**To remove your own rate:** press **Use TNB's AFA Rate**. The next rate in this list is then used:
+
+1. Your own rate
+2. A rate from the webhook, or from a URL given to `fetch_afa_rate` or `fetch_all_rates`. **Auto Fetch Tariffs** replaces it
+3. The rate from your saved link, in **AFA API URL**. It is fetched when you save it and then every week
+4. TNB's published rate, checked every day
+5. The rates built into this version
+
+The `source` attribute of `number.tnb_calculator_afa_rate` says which one is in use.
+
+**To go back to TNB for everything,** run this. It clears your own AFA rate, your link, fetched rates and an AFA threshold that you set:
+
+```yaml
+service: tnb_calculator.reset_tariff_rates
+data:
+  confirm: "RESET"  # Type exactly "RESET" to confirm
+```
 
 ### Reset Storage
 
@@ -436,6 +486,7 @@ Go to Settings > Devices & Services > TNB Calculator > Configure.
 - **Replaced your meter?** Choose the new one there. Do not delete the entry. Totals, history, NEM balance and settings are kept, and counting goes on from the new meter's present reading. If Settings > Repairs shows a jump on the old meter, answer it first, or that amount is dropped.
 - **No more solar or ToU?** Clear the export sensor or the Calendarific API key.
 - **Billing start day:** see [Custom Billing Cycles](#monthly-calculation--custom-billing-cycles).
+- **Dashboard cards:** choose your power sensors and weather for the [dashboard](#dashboard). They do not change your bill.
 
 ## Requirements
 
@@ -452,7 +503,18 @@ Go to Settings > Devices & Services > TNB Calculator > Configure.
 
 ## Sensor Entities
 
-After setup, these sensors will be created:
+After setup, the entities are sorted into these devices:
+
+| Device | What is on it |
+|---|---|
+| **TNB Calculator** | Day and period status, holiday, High Usage Alert, billing start day, and the health of the integration |
+| **TNB Calculator Bill** | Bill, costs, charges and predictions |
+| **TNB Calculator Energy** | Import, peak and off-peak, net energy, daily average, usage tier |
+| **TNB Calculator Today** | Today's energy and cost |
+| **TNB Calculator Solar** | Export, NEM credit and rebates |
+| **TNB Calculator Rates & AFA** | Rates, AFA rate, AFA threshold, AFA link and AFA advice |
+
+Without an export sensor, a new install has no Solar device. Installs from before v5.0.0 keep theirs.
 
 ### Main Sensors
 - **Total Cost (ToU)**: Your monthly TNB bill with Time of Use rates
@@ -483,7 +545,11 @@ After setup, these sensors will be created:
 - **High Usage Alert**: Binary sensor (on from 50 kWh below the AFA threshold)
 - **Holiday Today**: Binary sensor (on during public holidays)
 
-### Settings on the Device Page
+### Settings on the Rates & AFA Device
+- **AFA Rate**: The rate in use. Type another one to use your own
+- **Use TNB's AFA Rate**: Removes your own rate. You can only press it while you use one
+- **AFA API URL**: The link to your own rate server. Leave it empty to use TNB's rate
+- **Auto Fetch Tariffs (Experimental)**: Gets the other rates from the tariff server. The AFA rate and limit follow TNB with or without it
 - **AFA Threshold**: The monthly usage up to which AFA, the RM10 retail charge and service tax do not apply. It follows TNB by itself, but you can set your own value
 
 ### Diagnostic Sensors
@@ -521,7 +587,7 @@ After setup, these sensors will be created:
 - Uses official TNB tariff rates for Malaysia
 - Includes all charges: generation, AFA, capacity, network, retail, ICT, service tax and KWTBB
 - **AFA threshold**: AFA, the RM10 retail charge and service tax apply only when a cycle's usage is above it. It is 800 kWh from 1 September to 31 December 2026, and 600 kWh otherwise. The value for 2027 is not confirmed, and a notice in Settings > Repairs says so from January until it is known
-- **AFA rate**: TNB's rate for each month. The integration reads TNB's public rate file once a day and sends no user data. Until TNB confirms a new month, the last confirmed rate is used
+- **AFA rate**: TNB's rate for each month, unless you set your own. The integration reads TNB's public rate file once a day and sends no user data. Until TNB confirms a new month, the last confirmed rate is used
 - A billing cycle over a month end uses the rate and threshold of each month
 - The energy rate is higher when a cycle's usage is above 1,500 kWh
 - Calculates export credits for solar users, at the same energy rate as the import. This has not been checked against a real solar bill
@@ -554,8 +620,37 @@ After installation, your sensors will show:
 - Remaining days in billing cycle
 - Holiday status (ToU users)
 
-### Dashboard Cards
-You can add these sensors to your dashboard:
+### Dashboard
+
+Version 5.0 comes with its own cards. You need nothing else from HACS, and you do not have to add a resource.
+
+1. After the update, reload the page in your browser once
+2. Go to Settings > Dashboards, click **Add dashboard**, then **New dashboard from scratch**. Give it a name and open it
+3. Click the pencil (**Edit dashboard**), then the three dots, then **Raw configuration editor**
+4. Delete what is there and paste all of [`dashboards/tnb_calculator_cards.yaml`](dashboards/tnb_calculator_cards.yaml)
+5. Save, then close the editor
+
+It works on a computer and on a phone, and also if you renamed your entities.
+
+**Show live power on the house (optional):** go to Settings > Devices & services > TNB Calculator > Configure and open **Dashboard cards**.
+
+| Setting | What to choose |
+|---|---|
+| **Grid power sensor** | The power from TNB now, in W or kW. A positive number means buying |
+| **Grid power is negative when buying** | Turn this on if your sensor shows the opposite |
+| **Solar power sensor** | The power your panels make now, in W or kW. Leave empty without solar |
+| **Weather** | Shows clouds and rain |
+
+None of these changes your bill.
+
+- **Peak colours and festive decorations** need Time of Use, so a Calendarific API key. There are decorations for Hari Raya, Chinese New Year, Deepavali, Merdeka and Malaysia Day
+- **Today's rates** is only shown with Time of Use, and **Solar** only with an export sensor
+- **To turn off motion**, edit a card and turn off **Motion**
+
+More about each card, and dashboards in YAML mode: [dashboards/README.md](dashboards/README.md).
+
+### Simple Entities Card
+You can also use the sensors in any other card:
 
 ```yaml
 type: entities
@@ -565,23 +660,8 @@ entities:
   - entity: sensor.tnb_calculator_net_energy
 ```
 
-## Pre-built Dashboard (Bubble Card + ApexCharts)
-- **Location:** `dashboards/tnb_calculator_dashboard.yaml`
-- **Dependencies:**
-  - [Bubble Card](https://github.com/Clooos/Bubble-Card)
-  - [ApexCharts Card](https://github.com/RomRider/apexcharts-card)
-
-### Use as a dedicated dashboard
-1. Make sure both custom cards are installed and added under *Settings -> Dashboards Resources*.
-2. Copy `dashboards/tnb_calculator_dashboard.yaml` into your `config/www/` (or include it via your dashboard YAML).
-3. In Home Assistant, create a new dashboard and paste the contents of the file. It renders monthly summaries, daily usage, diagnostics, and service buttons.
-
-### Add as an extra view to an existing dashboard
-1. Open your dashboard YAML.
-2. Append the `views:` block from `dashboards/tnb_calculator_dashboard.yaml` (or merge its single view with your layout).
-3. Update entity IDs if you renamed any sensors.
-
-The layout uses Bubble Card for quick metrics and ApexCharts for energy/cost trends. Buttons at the bottom call `tnb_calculator.compare_with_bill` and `tnb_calculator.reset_storage`.
+### Older Dashboard Template
+`dashboards/tnb_calculator_dashboard.yaml` still works. It is one view with plain lists and charts, and needs the [ApexCharts Card](https://github.com/RomRider/apexcharts-card) from HACS. If you renamed any sensors, change their entity IDs in it.
 
 ### Automations
 
@@ -663,7 +743,7 @@ action:
 - For ToU users, verify your Calendarific API key is working
 - Check if your energy sensors report in kWh, Wh or MWh
 - Check that the AFA Threshold and your billing start day match your bill
-- If you set the AFA rate yourself, it is used until you run `reset_tariff_rates`, but only while the **Auto Fetch Tariffs** switch is off. With the switch on, TNB's rate takes over again. Turn the switch off first, then set your rate
+- Check which AFA rate is used: the `source` attribute of `number.tnb_calculator_afa_rate` says where it comes from. `manual` is your own rate, and `link` is from your AFA link. See [AFA Rate and Threshold](#afa-rate-and-threshold)
 
 ### Sudden Spikes or Meter Resets
 - **Outages**: When your meter comes back, the energy used meanwhile is added and spread over the time it was away
@@ -697,6 +777,7 @@ This integration is open source. Feel free to modify and share.
 
 ## Version History
 
+- v5.0.0: Animated dashboard cards, own AFA rate, working AFA link, entities sorted into devices
 - v4.5.1: Correct bills with dated AFA threshold and monthly AFA rates, daily TNB rate check, no more frozen totals, meter replacement, Configure fixed
 - v4.5.0: Spike indicator sensor, HA notification alert, instant fix button, smart button availability
 - scraper v3.1.0: rates.js direct fetch, fixed sign bug, daily schedule, non-blocking startup

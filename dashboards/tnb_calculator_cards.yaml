@@ -1,0 +1,49 @@
+# TNB Calculator dashboard, for version 5.0 and later. The cards come with the
+# integration, so nothing else from HACS is needed.
+#
+# How to use it: see "Cards Dashboard" in dashboards/README.md. In short, make a new
+# empty dashboard and paste all of this into its Raw configuration editor.
+#
+# It names no entities, so it also works if you renamed them. The rates card hides
+# itself without Time of Use, and the solar card without an export sensor.
+views:
+  - title: TNB
+    path: tnb
+    icon: mdi:home-lightning-bolt
+    type: sections
+    max_columns: 2
+    sections:
+      - type: grid
+        column_span: 2
+        cards:
+          - type: custom:tnb-home-card
+            grid_options:
+              columns: full
+      - type: grid
+        column_span: 2
+        cards:
+          - type: custom:tnb-afa-card
+            grid_options:
+              columns: 12
+          - type: custom:tnb-bill-card
+            grid_options:
+              columns: 12
+      - type: grid
+        column_span: 2
+        # Below each other: beside a rates card that hides itself, there would be a hole.
+        cards:
+          - type: custom:tnb-rates-card
+            grid_options:
+              columns: full
+          - type: custom:tnb-afa-rate-card
+            grid_options:
+              columns: full
+      - type: grid
+        column_span: 2
+        cards:
+          - type: custom:tnb-history-card
+            grid_options:
+              columns: full
+          - type: custom:tnb-solar-card
+            grid_options:
+              columns: full
