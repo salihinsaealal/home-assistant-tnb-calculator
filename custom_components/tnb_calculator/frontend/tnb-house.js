@@ -54,6 +54,7 @@ export function lights(when) {
 /** Whether words on the sky must be white. */
 export function darkSky(when) {
   const { night, dusk, grey } = sky(when);
+  if (when.weather === "haze") return night > 0.45; // It covers the colours of the evening.
   return night > 0.35 || (dusk > 0.55 && grey < 0.5);
 }
 
@@ -168,11 +169,12 @@ export function step(state, cable, length, dt) {
     for (let head = Math.ceil(length / gap) * gap - gap / 2; head > 0; head -= gap) pulses.push({ head, id: pulses.length });
     state = { power: cable.power, back: cable.back, pulses };
   }
-  const power = state.power + (cable.power - state.power) * (1 - Math.exp(-dt / 0.4)), gap = gapOf(power);
-  const pulses = state.pulses.map(({ head, id }) => ({ head: head + speedOf(power) * dt, id })).filter(({ head }) => head - LONGEST < length);
-  const last = pulses.at(-1);
+  const power = state.power + (cable.power - state.power) * (1 - Math.exp(-dt / 0.4));
+  // On a short cable the next pulse comes at the latest when the last one has left.
+  const gone = length + LONGEST, gap = Math.min(gapOf(power), gone);
+  const pulses = state.pulses.map(({ head, id }) => ({ head: head + speedOf(power) * dt, id })), last = pulses.at(-1);
   if (last.head >= gap) pulses.push({ head: Math.min(last.head - gap, speedOf(power) * dt), id: last.id + 1 });
-  return { power, back: cable.back, pulses };
+  return { power, back: cable.back, pulses: pulses.filter(({ head }) => head < gone) };
 }
 
 /** Where the arrows of a cable stand when nothing moves. */
@@ -318,9 +320,16 @@ export class House {
     const afa = this.#part("afa");
     if (view.tag) afa.textContent = view.tag.text;
     afa.classList.toggle("near", Boolean(view.tag?.near));
+    if (!this.#shown && !view.flat) this.#wait();
     this.#load();
     this.#arrange();
     this.#move();
+  }
+
+  /** Before the first picture there is only the sky. */
+  #wait() {
+    for (const [light, share] of Object.entries(lights(this.#view))) this.#node.querySelector(`[data-sky="${light}"]`).style.setProperty("opacity", share);
+    this.#weather();
   }
 
   /** On the screen, or not. Off it nothing moves and nothing is asked for. */

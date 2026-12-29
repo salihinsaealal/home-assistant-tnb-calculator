@@ -634,7 +634,8 @@ class HomeCard extends TnbCard {
   fill({ data, settings, states, now, zone }) {
     const flow = core.flow({ data, settings, states }), { over } = data;
     const limit = core.limitText(data), { title, line } = core.headline(data, flow, now, zone), bar = core.limitBar(data);
-    const peak = core.isPeak(data, now, zone), silent = data.meters?.import?.ok === false;
+    // Without Time of Use there is no peak and no off-peak, so no colour of either.
+    const peak = data.tou ? core.isPeak(data, now, zone) : null, silent = data.meters?.import?.ok === false;
     this.write("title", title);
     this.write("line", line);
     this.write("limit", limit.title);

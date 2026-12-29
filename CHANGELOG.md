@@ -28,7 +28,7 @@ All notable changes to TNB Calculator will be documented in this file.
   the limit, while you can still do something. After it, the card says **AFA applies** with the extra
   cost, the power you buy glows brighter, and what is over the limit is amber.
 - The flat house has a modern look.
-- The first time you open **Dashboard cards** in Configure without anything chosen, it is already open.
+- **Dashboard cards** in Configure is already open while you have not chosen anything there.
 
 ### Fixed
 - **Solar power was hard to follow:** it moved only on a short piece of cable, always at one speed. Now
