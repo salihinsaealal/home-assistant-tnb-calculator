@@ -361,7 +361,8 @@ def _form_schema(values: Dict[str, Any], *, cards: bool = False) -> vol.Schema:
     marker = vol.Optional(
         CONF_CARDS, description={"suggested_value": saved} if saved else None
     )
-    return schema.extend({marker: section(card_fields, {"collapsed": True})})
+    # Open until something is chosen, or nobody finds the weather and the power sensors.
+    return schema.extend({marker: section(card_fields, {"collapsed": bool(saved)})})
 
 
 class TNBCalculatorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):

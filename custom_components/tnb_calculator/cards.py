@@ -35,13 +35,13 @@ _LOCK = f"{DOMAIN}_cards_lock"
 
 
 class CardFiles(HomeAssistantView):
-    """Serve the card files, which a browser may keep for a month without asking.
+    """Serve the card files and pictures, which a browser may keep for a month without asking.
 
     Home Assistant's own static paths would say the same of a file that is not there,
     as while an update replaces them, and a phone would remember that instead.
     """
 
-    url = URL_PATH + "/{name:[a-z-]+[.]js}"
+    url = URL_PATH + "/{name:[a-z-]+[.](?:js|webp)}"
     name = f"{DOMAIN}:cards"
     requires_auth = False  # A script tag cannot sign in. There is nothing about the user in them.
 
@@ -51,11 +51,14 @@ class CardFiles(HomeAssistantView):
             body = await hass.async_add_executor_job((FOLDER / name).read_bytes)
         except OSError:
             return web.Response(status=404)
+        headers = {"Cache-Control": "public, max-age=2678400"}
+        if name.endswith(".webp"):  # Compressed already.
+            return web.Response(body=body, content_type="image/webp", headers=headers)
         reply = web.Response(
             body=body,
             content_type="text/javascript",
             charset="utf-8",
-            headers={"Cache-Control": "public, max-age=2678400", "Vary": "Accept-Encoding"},
+            headers={**headers, "Vary": "Accept-Encoding"},
         )
         reply.enable_compression()  # A quarter of the size, which counts on a slow phone.
         return reply

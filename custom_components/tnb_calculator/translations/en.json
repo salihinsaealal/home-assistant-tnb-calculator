@@ -60,13 +60,13 @@
               "grid_power": "Grid power sensor",
               "grid_power_reversed": "Grid power is negative when buying",
               "solar_power": "Solar power sensor",
-              "weather": "Weather"
+              "weather": "Weather source"
             },
             "data_description": {
               "grid_power": "The power now, in W or kW. A positive number means buying from TNB.",
               "grid_power_reversed": "Turn this on if the grid power sensor shows a negative number while you buy from TNB.",
               "solar_power": "The power your solar panels make now, in W or kW. Leave empty without solar.",
-              "weather": "Used to show clouds and rain."
+              "weather": "Any weather integration works, such as Met.no, OpenWeatherMap or Pirate Weather, which has the data of MerrySky. The house then shows clouds, rain, storms and haze. When empty, the sky is always clear."
             }
           }
         }
