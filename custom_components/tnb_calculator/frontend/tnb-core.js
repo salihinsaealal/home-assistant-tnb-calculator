@@ -81,6 +81,31 @@ export function flow({ data, settings, states }) {
   return { grid, solar, home, dir: whole > 0 ? "in" : whole < 0 ? "out" : null };
 }
 
+const SOLAR_FROM = 40; // In W. Less is what an inverter reports at dusk.
+
+/**
+ * What runs through each cable: null when nothing does or nobody can be certain, else
+ * `power` in W (0 when it runs but is not known), `gold` the share that is from the roof, `tnb` the colour of the
+ * rest, `back` when it runs from TNB to the house, and `hot` when it is bought above the AFA limit.
+ * `flow` is from flow(), `peak` from isPeak().
+ */
+export function cables({ grid, solar, home, dir }, { solar: has, peak, over }) {
+  const tnb = has || dir !== "out" ? (peak === null ? "grey" : peak ? "orange" : "blue") : "grey";
+  const sold = dir === "out" ? -grid : 0, bought = dir === "in" ? grid : 0, hot = Boolean(over && bought);
+  const cable = (power, gold, back = false, isHot = false) => ({ power, gold, tnb, back, hot: isHot });
+  // Only the roof can give what is sold, whatever its sensor says.
+  const roof = has && sold ? Math.max(solar ?? 0, sold) : has && solar >= SOLAR_FROM ? solar : 0;
+  let house = null;
+  if (home) house = cable(home, sold ? 1 : roof ? Math.min(1, solar / home) : 0, false, hot);
+  else if (home === null && has && sold) house = cable(0, 1);
+  else if (home === null && bought) house = cable(bought, 0, false, hot);
+  return {
+    solar: roof ? cable(roof, 1) : null,
+    home: house,
+    grid: sold ? cable(sold, has ? 1 : 0) : bought ? cable(bought, 0, true, hot) : null,
+  };
+}
+
 /** Date, weekday and hour of a time in Home Assistant's time zone, not the browser's. */
 function local(date, timeZone) {
   const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
@@ -266,6 +291,25 @@ export function limitText(data) {
     label: near ? `${left} kWh left` : "",
     flag: near ? "near" : "none",
   };
+}
+
+const MARK = 80; // Where the limit is on a bar, in %. So going over it still shows.
+
+/** The widths of a usage bar in %: up to the limit, and past it. */
+export function limitBar(data) {
+  const { usage, over, limit: { value } } = data;
+  const all = value > 0 ? Math.min(100, usage / value * MARK) : usage > 0 ? 100 : 0, used = Math.min(all, MARK);
+  const { flag } = limitText(data), round = (v) => Math.round(v * 10) / 10;
+  return { used: round(used), past: over ? round(all - used) : 0, near: flag === "near", known: !uncounted(data) };
+}
+
+/** The few words beside the meter in the picture, or null. */
+export function limitTag(data) {
+  const { flag } = limitText(data);
+  if (flag === "over") return { text: "AFA applies", near: false };
+  if (flag !== "near") return null;
+  const left = amount(Math.max(0, data.limit.value - data.usage));
+  return { text: left ? `${left} kWh to AFA` : "At the limit", near: true };
 }
 
 /** The limit and how long it stays. */
