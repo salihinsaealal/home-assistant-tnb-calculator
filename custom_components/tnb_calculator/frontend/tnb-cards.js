@@ -1,33 +1,33 @@
 // TNB Calculator cards. Served and loaded by the integration; no build step, no libraries.
-// tnb-core.js holds the words and sums, tnb-scene.js the drawing. This file is the cards.
+// tnb-core.js holds the words and sums, tnb-house.js the 3D house, tnb-scene.js the flat one. This file is the cards.
 //
 // Home Assistant shows "Configuration error" for a card that is not defined within 2 seconds. So this file
-// defines them all without waiting for anything, and they show a placeholder until the other two are there.
+// defines them all without waiting for anything, and they show a placeholder until the others are there.
 
-const VERSION = "5.0.2"; // The same in all three files, see Files.
+const VERSION = "5.0.2"; // The same in all four files, see Files.
 const DOCS = "https://github.com/salihinsaealal/home-assistant-tnb-calculator";
 const EDITOR = "tnb-card-editor";
 
-// ---- the other two files ----
+// ---- the other files ----
 
-let core = null, scene = null;
+let core = null, scene = null, house = null;
 const HERE = new URL(import.meta.url);
 const PAUSES = [1000, 2000, 5000, 10000, 30000]; // After each failed try. The last one goes on.
 const STALLED = 30000; // A try that says nothing for so long is not waited for.
 const LATE = 10000; // From here on the cards say that they are not loaded.
 const WAITING = new Set(); // Cards on the page without the files.
 
-/** Loads tnb-core.js and tnb-scene.js, side by side and for as long as it takes. */
+/** Loads the other files, side by side and for as long as it takes. */
 class Files {
   words = ""; // Why there is no card yet, once that takes long.
   #paused = new Set(); // The next try of each file that failed.
   #wakes = ["visibilitychange", "online"];
 
-  /** Resolves to both. */
+  /** Resolves to all of them. */
   async start() {
     for (const type of this.#wakes) (type === "online" ? window : document).addEventListener(type, this.again);
     const late = setTimeout(() => this.#say(this.words || "This card could not be loaded yet. It is tried again by itself."), LATE);
-    const files = await Promise.all([this.#get("./tnb-core.js"), this.#get("./tnb-scene.js")]);
+    const files = await Promise.all(["./tnb-core.js", "./tnb-scene.js", "./tnb-house.js"].map((name) => this.#get(name)));
     clearTimeout(late);
     for (const type of this.#wakes) (type === "online" ? window : document).removeEventListener(type, this.again);
     return files;
@@ -340,6 +340,9 @@ export class TnbCard extends HTMLElement {
   /** The card's markup was just put in place, before fill(). The place to listen to its buttons. */
   built() {}
 
+  /** The card's markup is about to go. The place to stop what works on it. */
+  torn() {}
+
   /** The entities whose live states fill() uses. */
   live() {
     return [];
@@ -380,6 +383,11 @@ export class TnbCard extends HTMLElement {
 
   get preview() {
     return this.#preview;
+  }
+
+  /** Motion is turned off for this card. */
+  get motionless() {
+    return [false, "off"].includes(this.#config?.motion);
   }
 
   getCardSize() {
@@ -461,7 +469,7 @@ export class TnbCard extends HTMLElement {
       this.#write(entry, now, hass);
     }
     this.flag("dark", hass.themes?.darkMode);
-    this.flag("still", config.motion === false || config.motion === "off");
+    this.flag("still", this.motionless);
     this.flag("paused", !this.visible);
   }
 
@@ -477,6 +485,7 @@ export class TnbCard extends HTMLElement {
 
   #build(kind, markup) {
     if (this.#shown === kind) return;
+    if (this.#shown === "card") this.torn();
     this.#shown = kind;
     const { title } = this.constructor, css = kind === "card" ? this.constructor.css : "";
     this.shadowRoot.innerHTML = `<style>${CSS}${css}</style><ha-card role="group" aria-label="${title}">${markup}<div class="edge"></div></ha-card>`;
@@ -538,50 +547,39 @@ const fire = (node, type, detail) => node.dispatchEvent(new CustomEvent(type, { 
 // ---- the house ----
 
 const STAT = "<div><dt></dt><dd></dd></div>";
-const BREATH = 3000; // As long as the red's animation in tnb-scene.js.
 
 class HomeCard extends TnbCard {
   static title = "Home energy";
   static meters = ["import", "export"];
-  static size = 10;
-  static tall = ["calc(min(360px, 96cqw) + 180px)", "calc(clamp(min(360px, 96cqw), 45cqw, 554px) + 86px)"];
-  static minColumns = 12; // Below 280 px the words would cover the flag.
-  // Only read for a card that is drawn, when the scene is there.
+  static size = 12;
+  static tall = ["calc(min(440px, 110cqw) + 280px)", "calc(clamp(440px, 47cqw, 600px) + 170px)"];
+  static minColumns = 12; // The labels need the width.
+  // Only read for a card that is drawn, when the other files are there.
   static get css() { return `
-    ${scene.SCENE_CSS}
+    ${scene.SCENE_CSS}${house.HOUSE_CSS}
     .all { display: flex; flex-direction: column; border-radius: inherit; }
+    /* The same height for both drawings, and before there is one. */
     .house {
-      flex: none;
-      position: relative; overflow: hidden;
+      flex: none; position: relative; overflow: hidden; height: min(440px, 110cqw);
       border-radius: calc(var(--radius) - var(--border)) calc(var(--radius) - var(--border)) 0 0;
     }
-    /* Not see-through: the white words over it must stay readable on a light card. */
-    .stale .scene { filter: saturate(.2); }
-    .words {
-      position: absolute; left: var(--side); right: var(--side); top: 8px; color: #fff; font-size: 13px;
-      text-shadow: 0 1px 3px rgba(8,24,46,.9), 0 0 14px rgba(8,24,46,.75);
-    }
+    @container (min-width: 700px) { .house { height: clamp(440px, 47cqw, 600px); } }
+    .flat .scene, .flat .scene svg { height: 100%; }
+    /* Not see-through: the words over it must stay readable. */
+    .stale .box, .stale .flat { filter: saturate(.2); }
+    .words { position: absolute; left: var(--side); right: var(--side); top: 10px; font-size: 13px; }
+    .flat-drawing .words { text-shadow: 0 1px 3px rgba(8,24,46,.9), 0 0 14px rgba(8,24,46,.75); }
     .words h2 { font-size: 20px; font-weight: 700; line-height: 1.1; }
     .words p { margin-top: 3px; }
-    .label {
-      position: absolute; left: var(--side); bottom: 12px; max-width: calc(100% - 2 * var(--side)); box-sizing: border-box; padding: 5px 10px;
-      border-radius: 10px; color: #fff; background: #d0101d; border: 2px solid #fff; font-size: 12px; font-weight: 700; line-height: 1.3;
-    }
-    /* Smaller only where the flag would be behind the words. */
-    @container (min-width: 360px) {
-      .words { top: 12px; font-size: 14px; }
-      .words h2 { font-size: 22px; }
-      .label { padding: 7px 14px; font-size: 14px; }
-    }
+    @container (min-width: 360px) { .words { top: 14px; font-size: 14px; } .words h2 { font-size: 22px; } }
     @container (min-width: 700px) {
-      .words { top: clamp(12px, 1.7cqw, 20px); font-size: clamp(14px, 1.3cqw, 16px); }
+      .words { top: clamp(14px, 1.7cqw, 20px); font-size: clamp(14px, 1.3cqw, 16px); }
       .words h2 { font-size: clamp(22px, 2.6cqw, 32px); }
-      .label { bottom: clamp(12px, 1.7cqw, 20px); font-size: clamp(14px, 1.4cqw, 17px); }
     }
     /* The live power goes on without the meter. Only what it counted is old. */
-    .stale .stats, .silent .stats .count, .uncounted .scene [data-p="usage"], .uncounted .scene [data-p="limit"] { opacity: .7; filter: saturate(.35); }
+    .stale .stats, .stale .used, .silent .stats .count, .uncounted .used, .uncounted .afa { opacity: .7; filter: saturate(.35); }
     .about p { padding: 10px var(--side) 0; }
-    .stats { flex: 1 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-content: center; padding: 16px var(--side); }
+    .stats { flex: 1 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-content: center; padding: 16px var(--side) 12px; }
     .stats div { display: flex; flex-direction: column-reverse; justify-content: flex-end; }
     .stats dt { color: var(--secondary-text-color); }
     .stats dd { font-size: 22px; font-weight: 700; line-height: 1.3; }
@@ -592,33 +590,37 @@ class HomeCard extends TnbCard {
         padding-top: 10px; border-top: 1px solid var(--track);
       }
     }
-    @container (min-width: 600px) { .stats { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 1fr; padding-bottom: 20px; } }
-    .gold { color: var(--gold); } .blue { color: var(--blue); } .orange { color: var(--orange); } .red { color: var(--red); }
-    .glow {
-      position: absolute; inset: calc(-1 * var(--border)); border-radius: var(--radius); pointer-events: none;
-      box-shadow: inset 0 0 0 4px #ff2d2d, inset 0 0 70px rgba(255,30,40,.75);
-    }
+    @container (min-width: 600px) { .stats { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 1fr; } }
+    .gold { color: var(--gold); } .blue { color: var(--blue); } .orange { color: var(--orange); }
+    .used { padding: 4px var(--side) var(--side); }
+    /* The limit is at 80% of the width, so going over it still shows. */
+    .usage { position: relative; display: flex; height: 8px; margin-bottom: 9px; border-radius: 4px; background: var(--track); }
+    .usage i { width: var(--used, 0%); border-radius: 4px 0 0 4px; background: #5b8fe0; transition: width .5s; }
+    .usage i + i { width: var(--past, 0%); border-radius: 0 4px 4px 0; background: #d99a2b; }
+    .near .usage i { background: #d99a2b; }
+    .usage u { position: absolute; left: 80%; top: -4px; width: 2px; height: 16px; background: var(--primary-text-color); }
+    .used b { font-weight: 600; }
+    .near .used b { color: var(--amber); }
   `; }
 
   static get markup() {
-    return `<div class="all"><div class="house">${scene.sceneMarkup()}
-      <div class="words"><h2 data-t="title"></h2><p data-t="line"></p></div>
-      <div class="label" data-t="label" hidden></div></div>
-      <div class="about"><p class="who" data-t="who" hidden></p><p class="old" data-t="old" hidden></p><p class="old" data-t="silent" hidden></p></div><dl class="stats"></dl></div><div class="glow" aria-hidden="true"></div>`;
+    return `<div class="all"><div class="house">${house.HOUSE_MARKUP}
+      <div class="words"><h2 data-t="title"></h2><p data-t="line"></p></div></div>
+      <div class="about"><p class="who" data-t="who" hidden></p><p class="old" data-t="old" hidden></p><p class="old" data-t="silent" hidden></p></div><dl class="stats"></dl>
+      <div class="used"><div class="usage" aria-hidden="true"><i></i><i></i><u></u></div>
+      <div class="row top"><b data-t="limit"></b><span class="sub" data-t="usage"></span></div><p class="sub" data-t="after"></p></div></div>`;
   }
 
-  #breath = null;
-  #over = false;
-  #timer = null;
+  #house = null;
+  #scene = null; // What the flat drawing shows, also while it is not needed.
 
-  connectedCallback() {
-    this.#breath?.load();
-    super.connectedCallback();
+  torn() {
+    this.#house.stop();
+    this.#house = this.#scene = null;
   }
 
-  disconnectedCallback() {
-    super.disconnectedCallback();
-    this.#stop();
+  built() {
+    this.#house = new house.House(this.shadowRoot, HERE.href, (on) => this.#flat(on));
   }
 
   live({ settings }) {
@@ -626,28 +628,50 @@ class HomeCard extends TnbCard {
   }
 
   fill({ data, settings, states, now, zone }) {
-    const flow = core.flow({ data, settings, states });
-    const limit = core.limitText(data), { title, line } = core.headline(data, flow, now, zone);
-    const weather = states[settings.weather]?.state, peak = core.isPeak(data, now, zone), silent = data.meters?.import?.ok === false;
+    const flow = core.flow({ data, settings, states }), { over } = data;
+    const limit = core.limitText(data), { title, line } = core.headline(data, flow, now, zone), bar = core.limitBar(data);
+    const condition = states[settings.weather]?.state, peak = core.isPeak(data, now, zone), silent = data.meters?.import?.ok === false;
     this.write("title", title);
     this.write("line", line);
-    this.write("label", data.over ? limit.label : "");
-    scene.paint(this.shadowRoot, scene.sceneView({
-      hour: core.sceneHour(now, states["sun.sun"], zone), weather: core.weatherKind(weather), lightning: scene.hasLightning(weather),
-      usage: data.usage, limit: data.limit.value, over: data.over, near: limit.flag === "near", label: limit.label, silent,
-      solar: data.solar, flow, peak, decoration: core.decoration(core.holidayNow(data, now, zone)),
-    }));
+    this.write("limit", limit.title);
+    this.write("usage", `${core.usageText(data)} of ${data.limit.value} kWh`);
+    this.write("after", over ? limit.label : limit.line);
+    const { style } = this.shadowRoot.querySelector(".usage");
+    style.setProperty("--used", `${bar.used}%`);
+    style.setProperty("--past", `${bar.past}%`);
+    this.flag("over", over);
+    this.flag("near", bar.near);
+    this.flag("uncounted", silent); // The import meter's. The picture has nothing of the export meter.
+
+    const place = {
+      hour: core.sceneHour(now, states["sun.sun"], zone), weather: core.weatherKind(condition), solar: data.solar,
+      decoration: core.decoration(core.holidayNow(data, now, zone)),
+    };
+    this.#scene = scene.sceneView({
+      ...place, lightning: scene.hasLightning(condition), usage: data.usage, limit: data.limit.value, over: false, near: false, label: "", silent, flow, peak,
+    });
+    this.#paint();
+    this.#house.update({
+      ...place, title: this.#scene.title, cables: core.cables(flow, { solar: data.solar, peak, over }),
+      labels: this.#labels(data, settings, flow), tag: core.limitTag(data), still: this.motionless, flat: false,
+    });
     this.list(this.shadowRoot.querySelector(".stats"), STAT, this.#stats(data, settings, flow, peak, core.rateNow(data, now, zone)), (node, [name, value, colour]) => {
       const [dt, dd] = node.children;
       dt.textContent = name;
       dd.textContent = value;
       dd.setAttribute("class", colour);
     });
-    this.flag("over", data.over);
-    this.flag("near", limit.flag === "near");
-    this.flag("uncounted", silent); // The import meter's. The drawing has nothing of the export meter.
-    this.#over = data.over;
     this.looked();
+  }
+
+  /** The words beside the house. Only what is measured or can be calculated, and a hint for the panels. */
+  #labels(data, settings, flow) {
+    const solar = !settings.solar_power ? "No sensor chosen" : flow.solar === null ? "No reading" : core.powerText(flow.solar);
+    return [
+      data.solar && { name: "solar", text: solar, note: "Solar" },
+      flow.home !== null && { name: "home", text: core.powerText(flow.home), note: "Home" },
+      flow.grid !== null && { name: "grid", text: core.powerText(flow.grid), note: flow.dir === "out" ? "To TNB" : "From TNB" },
+    ].filter(Boolean);
   }
 
   /** The key numbers: name, value, colour. What this home does not measure is left out. */
@@ -658,21 +682,23 @@ class HomeCard extends TnbCard {
       solar && grid && ["Home", core.powerText(flow.home), ""],
       grid && [out ? "To TNB" : "From TNB", core.powerText(flow.grid), out ? "gold" : peak === null ? "" : peak ? "orange" : "blue"],
       ["Energy rate now", rate === null ? "—" : `RM${rate.toFixed(4)}`, peak ? "orange" : ""],
-      ["Bill so far", core.totalText(data), data.over ? "count red" : "count"],
+      ["Bill so far", core.totalText(data), "count"],
     ].filter(Boolean);
   }
 
-  looked() {
-    this.#breath ??= new core.Breath();
-    if (!this.#breath.over(this.#over, this.seen)) return;
-    this.#stop();
-    this.flag("breathing", true);
-    this.#timer = setTimeout(() => this.#stop(), BREATH);
+  /** The flat drawing is only made when it is needed. */
+  #flat(on) {
+    const place = this.shadowRoot.querySelector(".flat");
+    if (on && !place.children.length) place.innerHTML = scene.sceneMarkup();
+    this.#paint();
   }
 
-  #stop() {
-    clearTimeout(this.#timer);
-    this.flag("breathing", false);
+  #paint() {
+    if (this.#scene && this.shadowRoot.querySelector(".scene")) scene.paint(this.shadowRoot, this.#scene);
+  }
+
+  looked() {
+    this.#house?.run(this.visible);
   }
 }
 
@@ -1635,7 +1661,7 @@ export function define(type, cls, name, description) {
 }
 
 register(EDITOR, CardEditor);
-define("tnb-home-card", HomeCard, "house", "Your home with its power flow, the meter, the AFA flag and key numbers.");
+define("tnb-home-card", HomeCard, "house", "Your home with its power flow, the AFA limit and key numbers.");
 define("tnb-afa-card", AfaCard, "AFA limit", "Usage against the AFA limit, and what happens above it.");
 define("tnb-bill-card", BillCard, "bill so far", "The bill of this cycle, line by line.");
 define("tnb-rates-card", RatesCard, "today's rates", "Today's peak and off-peak hours, and now. For the Time of Use tariff.");
@@ -1643,9 +1669,9 @@ define("tnb-afa-rate-card", AfaRateCard, "AFA rate", "The AFA rate and where it 
 define("tnb-history-card", HistoryCard, "history", "Your last 12 bills, and the energy of each day or month.");
 define("tnb-solar-card", SolarCard, "solar", "Energy sent to TNB, the credit on this bill and the NEM balance. For homes with an export sensor.");
 
-/** When both other files are there. Not for a second copy of this file, whose cards are not the ones in use. */
+/** When the other files are there. Not for a second copy of this file, whose cards are not the ones in use. */
 export const ready = customElements.get("tnb-home-card") !== HomeCard ? null : FILES.start().then((files) => {
-  [core, scene] = files;
+  [core, scene, house] = files;
   for (const card of WAITING) draw(card);
   WAITING.clear();
 });

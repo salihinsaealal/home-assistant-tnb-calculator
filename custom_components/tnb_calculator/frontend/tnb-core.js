@@ -8,8 +8,8 @@ const WATTS = { W: 1, kW: 1000 };
 const MONTHS = ["January", "February", "March", "April", "May", "June",
   "July", "August", "September", "October", "November", "December"];
 const WEATHER = {
-  cloudy: "cloudy", "windy-variant": "cloudy",
-  rainy: "rain", pouring: "rain", lightning: "rain", "lightning-rainy": "rain",
+  partlycloudy: "partly", cloudy: "cloudy", "windy-variant": "cloudy",
+  rainy: "rain", pouring: "storm", lightning: "storm", "lightning-rainy": "storm",
   hail: "rain", snowy: "rain", "snowy-rainy": "rain",
   fog: "haze",
 };
@@ -647,22 +647,4 @@ export const isOld = (updated, now) => now - new Date(updated) > HOUR;
 
 export function lastUpdated(updated, now, timeZone) {
   return `Last updated ${updated.slice(0, 10) === local(now, timeZone).date ? "today" : `on ${dateText(updated)}`} at ${clockText(updated)}`;
-}
-
-/** When the red breathes: at first sight above the limit and when the limit is passed, never on an update. */
-export class Breath {
-  #done = false;
-
-  /** The card was put on the page again. */
-  load() {
-    this.#done = false;
-  }
-
-  /** True when the red must start now. */
-  over(isOver, isVisible) {
-    if (!isOver) this.#done = false;
-    if (!isOver || !isVisible || this.#done) return false;
-    this.#done = true;
-    return true;
-  }
 }

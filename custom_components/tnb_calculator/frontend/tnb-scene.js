@@ -21,8 +21,10 @@ const SKY = [
 // Sky by day and how much of it shows, the veil over the land, and how clear the sun and moon are.
 const WX = {
   clear: { day: ["#ffffff", "#ffffff"], cover: 0, veil: "#ffffff", strength: 0, sun: 1, moon: 1 },
+  partly: { day: ["#ffffff", "#ffffff"], cover: 0, veil: "#ffffff", strength: 0, sun: 1, moon: 1 },
   cloudy: { day: ["#7d93a3", "#cbd6db"], cover: 0.6, veil: "#5b6a75", strength: 0.12, sun: 0.45, moon: 0.5 },
   rain: { day: ["#465662", "#94a4ad"], cover: 0.85, veil: "#2c3e4c", strength: 0.3, sun: 0, moon: 0 },
+  storm: { day: ["#465662", "#94a4ad"], cover: 0.85, veil: "#2c3e4c", strength: 0.3, sun: 0, moon: 0 },
   haze: { day: ["#a99a83", "#dcc9a6"], cover: 0.75, veil: "#c9a56a", strength: 0.3, sun: 0.9, moon: 0.5 },
 };
 const NIGHT = ["#0c1320", "#222d3b"];
@@ -69,7 +71,7 @@ export function sceneView({
   hour: time, weather, lightning, usage, limit, over, near, label, solar, flow, peak, decoration, silent,
 }) {
   const hour = time % 24;
-  const wx = WX[weather], clear = weather === "clear", rain = weather === "rain";
+  const wx = WX[weather], clear = weather === "clear" || weather === "partly", rain = weather === "rain" || weather === "storm";
   const { colours, day, light, strength } = skyAt(hour);
   const low = hour > 17.3 || hour < 8; // The sun is near the horizon.
   const way = (hour - 7) / 12.3; // Of the sun, from east to west.

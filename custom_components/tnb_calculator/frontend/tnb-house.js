@@ -174,3 +174,452 @@ export function step(state, cable, length, dt) {
   if (last.head >= gap) pulses.push({ head: Math.min(last.head - gap, speedOf(power) * dt), id: last.id + 1 });
   return { power, back: cable.back, pulses };
 }
+
+/** Where the arrows of a cable stand when nothing moves. */
+export function arrows({ points, ends, length }, back) {
+  const count = Math.max(1, Math.round(length / 170));
+  return Array.from({ length: count }, (_, i) => {
+    const at = length * (i + 0.5) / count, next = Math.max(1, ends.findIndex((end) => end >= at));
+    const [a, b] = [points[next - 1], points[next]], share = (at - ends[next - 1]) / (ends[next] - ends[next - 1]);
+    return {
+      x: a[0] + (b[0] - a[0]) * share, y: a[1] + (b[1] - a[1]) * share,
+      angle: Math.atan2(b[1] - a[1], b[0] - a[0]) + (back ? Math.PI : 0),
+    };
+  });
+}
+
+// ---- on the page ----
+
+const NAMES = ["solar", "home", "grid"];
+const layers = (kind, more = "") => LIGHTS.map((light) => `<div class="${kind} ${light}" data-${kind}="${light}">${more}</div>`).join("");
+
+/** All that is over and in the picture. The words of the card go on top of it. */
+export const HOUSE_MARKUP = `<div class="skies" aria-hidden="true">${layers("sky")}<div class="sky haze" data-h="haze"></div>
+  <div class="clouds" data-h="clouds"><i></i><i></i><i></i><i></i></div></div>
+  <div class="box" data-h="box" role="img"><div class="ground"></div>${layers("light")}</div>
+  <div class="mist" data-h="mist" hidden></div><div class="flash" data-h="flash" hidden></div>
+  <div class="flat" data-h="flat" hidden></div>
+  <svg class="leads" aria-hidden="true">${NAMES.map((name) => `<g data-lead="${name}" hidden><path/><circle r="3.4"/></g>`).join("")}</svg>
+  <canvas aria-hidden="true"></canvas>
+  ${NAMES.map((name) => `<div class="tag" data-tag="${name}" hidden><b></b><span></span></div>`).join("")}
+  <div class="afa" data-h="afa" hidden></div>`;
+
+export const HOUSE_CSS = `
+  .house { color: #1a1e21; }
+  .house.white { color: #fff; }
+  .house > .skies, .house > .flat, .house > canvas, .house > .leads, .house > .mist, .house > .flash { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .house > canvas, .house > .leads, .house > .tag, .house > .afa { pointer-events: none; }
+  .sky { position: absolute; inset: 0; opacity: 0; }
+  .sky.day { background: linear-gradient(#cbd9e3, #eef0ed 72%); }
+  .sky.dusk { background: linear-gradient(#3a3c55, #6d5a66 70%, #7a6261); }
+  .sky.night { background: linear-gradient(#0d1118, #1b222d); }
+  .sky.grey { background: linear-gradient(#a5afb6, #cdd1d1); }
+  .sky.haze { background: linear-gradient(#cdbfa4, #e4dccb); transition: opacity .8s; }
+  .mist { background: linear-gradient(#cdbfa400, #cdbfa466 60%, #cdbfa433); }
+  .clouds { position: absolute; inset: 0; opacity: 0; transition: opacity .8s; }
+  .clouds i {
+    position: absolute; left: 0; top: -4%; width: 46%; height: 30%; border-radius: 50%;
+    background: radial-gradient(closest-side, #fffc, #fff0); animation: cloud 70s ease-in-out infinite alternate;
+  }
+  .clouds i:nth-child(2) { left: 46%; top: -10%; width: 58%; animation-duration: 95s; }
+  .clouds i:nth-child(3) { left: 22%; top: 8%; width: 34%; opacity: .7; animation-duration: 55s; }
+  .clouds i:nth-child(4) { left: 70%; top: 9%; width: 38%; opacity: .6; animation-duration: 80s; }
+  .box { position: absolute; }
+  .ground { position: absolute; left: 8%; right: 6%; top: 58%; height: 42%; background: radial-gradient(closest-side, #000a, #0000); opacity: .34; }
+  .light { position: absolute; inset: 0; opacity: 0; }
+  .light img { position: absolute; display: block; }
+  .flash { background: #eef4ff; opacity: 0; animation: flash 6s linear infinite; }
+  .leads path { stroke: currentColor; opacity: .55; }
+  .leads circle { fill: currentColor; }
+  .tag { position: absolute; left: 0; top: 0; line-height: 1.15; font-size: 14px; font-weight: 500; white-space: nowrap; }
+  .tag b { display: block; font-size: clamp(20px, 2.3cqw, 28px); font-weight: 700; }
+  .tag.words b { font-size: 15px; }
+  .afa {
+    position: absolute; left: 0; top: 0; display: flex; align-items: center; gap: 7px; padding: 7px 11px 7px 9px; border-radius: 99px;
+    background: #15191d; color: #fff; font-size: 13px; font-weight: 700; line-height: 1; white-space: nowrap;
+  }
+  .afa::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: #ffc02e; }
+  .afa.near { background: #ffc02e; color: #231800; }
+  .afa.near::before { background: #231800; }
+  .flat-drawing .tag { text-shadow: 0 1px 3px rgba(8,24,46,.9), 0 0 14px rgba(8,24,46,.75); }
+  @keyframes cloud { from { transform: translateX(-9%); } to { transform: translateX(14%); } }
+  @keyframes flash { 0%, 91% { opacity: 0; } 92% { opacity: .5; } 94% { opacity: .1; } 95% { opacity: .4; } 98%, 100% { opacity: 0; } }
+`;
+
+const PATIENCE = 5000; // How long the place of the house stays empty before the flat drawing comes.
+const PAUSES = [1000, 2000, 5000, 10000, 30000]; // After each failed try. The last one goes on.
+const FRAME = 31; // ms. On a screen with 60 or 120 pictures a second this gives 30.
+const GOLD = "#ffc02e", TNB = { blue: "#4b9bff", orange: "#ff7442", grey: "#dfe6ec" };
+const CLOUDS = { partly: 0.7, cloudy: 1, rain: 1, storm: 1, haze: 0.3 };
+const DROPS = Array.from({ length: 130 }, (_, i) => {
+  const of = (seed) => { const v = Math.sin(i * seed) * 43758.5; return v - Math.floor(v); };
+  return { x: of(12.99), y: of(78.23), size: 0.6 + of(37.72) * 0.7 };
+});
+/** Whether pulse `id` is from the roof, so that `share` of all of them are. */
+const isGold = (id, share) => {
+  const v = Math.sin((id % 64) * 12.9898) * 43758.5;
+  return v - Math.floor(v) < share;
+};
+
+/** The place on a lane that is `at` units from its start. */
+function pointAt({ points, ends, length }, at) {
+  const s = within(at, 0, length);
+  let i = 1;
+  while (i < ends.length - 1 && ends[i] < s) i++;
+  const share = (s - ends[i - 1]) / (ends[i] - ends[i - 1] || 1), [a, b] = [points[i - 1], points[i]];
+  return [a[0] + (b[0] - a[0]) * share, a[1] + (b[1] - a[1]) * share];
+}
+
+/**
+ * The house in the element `.house` under `root`, which holds HOUSE_MARKUP. `base` is the address of tnb-cards.js,
+ * and `onFlat` hears whether the flat drawing is needed: it is chosen, or there is no picture yet.
+ */
+export class House {
+  #node;
+  #base;
+  #onFlat;
+  #view = null;
+  #running = false;
+  #pictures = new Map(); // By file: { img, loaded, tries, timer }.
+  #shown = null; // The light on the screen: { all, view }.
+  #flat = false;
+  #patience = null;
+  #sizes = null; // A ResizeObserver.
+  #place = null;
+  #size = "";
+  #lanes = lanes(false);
+  #states = {};
+  #frame = null;
+  #last = 0;
+  #rained = 0;
+
+  constructor(root, base, onFlat) {
+    this.#node = root.querySelector(".house");
+    this.#base = base;
+    this.#onFlat = onFlat;
+  }
+
+  /**
+   * Show this. `view` is { hour, weather, solar, decoration, cables, labels, tag, still, flat, title }: `cables` from
+   * cables(), `labels` a list of { name, text, note }, `tag` from limitTag(), `still` when nothing may move.
+   */
+  update(view) {
+    this.#view = view;
+    this.#part("box").setAttribute("aria-label", view.title);
+    for (const name of NAMES) {
+      const label = view.labels.find((l) => l.name === name), node = this.#node.querySelector(`[data-tag="${name}"]`);
+      if (label) {
+        const [text, note] = node.children;
+        text.textContent = label.text;
+        note.textContent = label.note;
+        node.classList.toggle("words", !/\d/.test(label.text));
+      }
+    }
+    const afa = this.#part("afa");
+    if (view.tag) afa.textContent = view.tag.text;
+    afa.classList.toggle("near", Boolean(view.tag?.near));
+    this.#load();
+    this.#arrange();
+    this.#move();
+  }
+
+  /** On the screen, or not. Off it nothing moves and nothing is asked for. */
+  run(on) {
+    if (on === this.#running) return;
+    this.#running = on;
+    if (on) {
+      if (globalThis.ResizeObserver) {
+        this.#sizes = new ResizeObserver(() => { this.#arrange(); this.#move(); });
+        this.#sizes.observe(this.#node);
+      }
+      this.#load();
+      this.#arrange();
+    } else {
+      this.#sizes?.disconnect();
+      clearTimeout(this.#patience);
+      this.#patience = null;
+      for (const [file, picture] of this.#pictures) if (!picture.loaded) this.#drop(file, picture);
+    }
+    this.#move();
+  }
+
+  stop() {
+    this.run(false);
+  }
+
+  #part(name) {
+    return this.#node.querySelector(`[data-h="${name}"]`);
+  }
+
+  // ---- pictures ----
+
+  #load() {
+    const view = this.#view;
+    if (!view || !this.#running) return;
+    const wanted = view.flat ? [] : files(view);
+    for (const [file, picture] of this.#pictures) if (!picture.loaded && !wanted.includes(file)) this.#drop(file, picture);
+    for (const file of wanted) if (!this.#pictures.has(file)) this.#ask(file, { tries: 0 });
+    if (view.flat) this.#setFlat(true);
+    else if (!this.#shown) this.#patience ??= setTimeout(() => this.#setFlat(!this.#shown || this.#flat), PATIENCE);
+    this.#settle();
+  }
+
+  #drop(file, picture) {
+    clearTimeout(picture.timer);
+    picture.img.onload = picture.img.onerror = null;
+    this.#pictures.delete(file);
+  }
+
+  #ask(file, picture) {
+    this.#pictures.set(file, picture);
+    const img = picture.img = document.createElement("img"), url = new URL(`./${file}`, this.#base);
+    url.search = new URL(this.#base).search;
+    // A browser may remember that an address failed, so each new try has its own.
+    if (picture.tries) url.searchParams.set("try", `${picture.tries + 1}-${Date.now()}`);
+    img.alt = "";
+    img.decoding = "async";
+    img.onload = () => {
+      picture.loaded = true;
+      this.#hang(file, img);
+      this.#settle();
+    };
+    img.onerror = () => {
+      picture.timer = setTimeout(() => this.#ask(file, picture), PAUSES[Math.min(picture.tries, PAUSES.length - 1)]);
+      picture.tries++;
+      if (!this.#shown) this.#setFlat(true);
+    };
+    img.src = url.href;
+  }
+
+  /** Put a loaded picture in the layer of its light, not shown yet. */
+  #hang(file, img) {
+    const [, light, variant] = file.match(/^house-([a-z]+)(?:-([a-z]+))?\.webp$/);
+    const [x, y, width, height] = variant ? BOXES[variant] : [0, 0, WIDTH, HEIGHT];
+    img.setAttribute("data-variant", variant ?? "");
+    for (const [key, share] of [["left", x / WIDTH], ["top", y / HEIGHT], ["width", width / WIDTH], ["height", height / HEIGHT]]) {
+      img.style.setProperty(key, `${share * 100}%`);
+    }
+    img.hidden = true;
+    const layer = this.#node.querySelector(`[data-light="${light}"]`);
+    // The house itself below what lies on it.
+    if (variant) layer.append(img); else layer.prepend(img);
+  }
+
+  /** Show what is wanted once all of it is there. Until then what is on the screen stays. */
+  #settle() {
+    const view = this.#view;
+    if (!view || view.flat) return;
+    const ready = (light) => ["", ...variants(view)].every((variant) => this.#pictures.get(fileOf(light, variant))?.loaded);
+    let all = lights(view);
+    if (!LIGHTS.every((light) => !all[light] || ready(light))) {
+      const [first] = files(view), main = LIGHTS.find((light) => first === fileOf(light, ""));
+      if (this.#shown || !ready(main)) return;
+      all = Object.fromEntries(LIGHTS.map((light) => [light, light === main ? 1 : 0]));
+    }
+    const before = this.#shown?.all;
+    this.#shown = { all, view };
+    clearTimeout(this.#patience);
+    this.#patience = null;
+    const patches = variants(view);
+    LIGHTS.forEach((light, i) => {
+      for (const img of this.#node.querySelector(`[data-light="${light}"]`).children) {
+        const variant = img.getAttribute("data-variant");
+        img.hidden = variant !== "" && !patches.includes(variant);
+      }
+      // One light fades over the other, so the house is never see-through: what lies below comes at once and goes last.
+      const covered = (lit) => lit && LIGHTS.slice(i + 1).some((above) => lit[above] === 1);
+      const fade = !before ? "none" : covered(before) ? "none" : covered(all) ? "opacity 0s .8s" : "opacity .8s";
+      for (const kind of ["light", "sky"]) {
+        const { style } = this.#node.querySelector(`[data-${kind}="${light}"]`);
+        style.setProperty("transition", fade);
+        style.setProperty("opacity", all[light]);
+      }
+    });
+    this.#setFlat(false);
+    this.#weather();
+  }
+
+  #setFlat(on) {
+    if (on !== this.#flat) {
+      this.#flat = on;
+      this.#lanes = lanes(on);
+      this.#states = {};
+      this.#size = "";
+      this.#part("flat").hidden = !on;
+      this.#part("box").hidden = on;
+      this.#node.classList.toggle("flat-drawing", on);
+      this.#onFlat(on);
+    }
+    this.#weather();
+    this.#arrange();
+    this.#move();
+  }
+
+  /** The sky and the colour of the words on it, both as in the picture that is shown. */
+  #weather() {
+    const { hour, weather } = this.#shown?.view ?? this.#view, night = lights({ hour, weather: "clear" }).night;
+    this.#part("haze").style.setProperty("opacity", weather === "haze" ? 0.95 * (1 - night) : 0);
+    this.#part("clouds").style.setProperty("opacity", (CLOUDS[weather] ?? 0) * (1 - night * 0.88));
+    this.#part("mist").hidden = this.#flat || weather !== "haze";
+    this.#part("flash").hidden = this.#flat || weather !== "storm";
+    this.#node.classList.toggle("white", this.#flat || darkSky({ hour, weather }));
+  }
+
+  // ---- places ----
+
+  #arrange() {
+    const { clientWidth: width, clientHeight: height } = this.#node, view = this.#view;
+    if (!view || !width || !height) return;
+    const size = `${width} ${height}`;
+    if (size !== this.#size) {
+      this.#size = size;
+      const place = this.#place = layout(width, height, this.#flat), { style } = this.#part("box");
+      for (const [key, value] of [["left", place.box.x], ["top", place.box.y], ["width", place.box.width], ["height", place.box.height]]) style.setProperty(key, `${value}px`);
+      const canvas = this.#node.querySelector("canvas"), ratio = Math.min(globalThis.devicePixelRatio || 1, 2);
+      canvas.width = Math.round(width * ratio);
+      canvas.height = Math.round(height * ratio);
+      place.ratio = ratio;
+    }
+    const { labels, tag } = this.#place, bare = !this.#flat && !this.#shown; // Nothing to point at yet.
+    for (const name of NAMES) {
+      const at = labels?.find((l) => l.name === name), shown = !bare && at && view.labels.some((l) => l.name === name);
+      const node = this.#node.querySelector(`[data-tag="${name}"]`), lead = this.#node.querySelector(`[data-lead="${name}"]`);
+      node.hidden = !shown;
+      lead.toggleAttribute("hidden", !shown);
+      if (!shown) continue;
+      const [path, dot] = lead.children, { from, to, side } = at;
+      path.setAttribute("d", `M${from[0]} ${from[1]} L${to[0]} ${to[1]}`);
+      dot.setAttribute("cx", from[0]);
+      dot.setAttribute("cy", from[1]);
+      const wide = node.offsetWidth || 0, high = node.offsetHeight || 0;
+      this.#put(node, within(side === "left" ? to[0] - wide - 8 : to[0] + 8, 8, Math.max(8, width - wide - 8)), within(to[1], 4, height - high - 4));
+    }
+    const afa = this.#part("afa");
+    afa.hidden = bare || !view.tag;
+    if (!afa.hidden) this.#put(afa, Math.min(tag[0], width - (afa.offsetWidth || 0) - 8), tag[1] - (afa.offsetHeight || 0) / 2);
+  }
+
+  #put(node, x, y) {
+    node.style.setProperty("transform", `translate(${Math.round(x)}px, ${Math.round(y)}px)`);
+  }
+
+  // ---- what moves ----
+
+  /** Start or stop the frames, or draw the one picture that stays. */
+  #move() {
+    cancelAnimationFrame(this.#frame);
+    this.#frame = null;
+    const view = this.#view;
+    if (!view || !this.#running || !this.#place) return;
+    if (this.#still()) this.#draw(0);
+    else if (!this.#moves()) this.#draw(0);
+    else this.#frame = requestAnimationFrame(this.#tick);
+  }
+
+  #still() {
+    return this.#view.still || matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+
+  #rain() {
+    return !this.#flat && ["rain", "storm"].includes((this.#shown?.view ?? this.#view).weather);
+  }
+
+  #moves() {
+    return this.#rain() || ((this.#flat || this.#shown) && Object.values(this.#view.cables).some(Boolean));
+  }
+
+  #tick = (now) => {
+    this.#frame = requestAnimationFrame(this.#tick);
+    if (now - this.#last < FRAME) return;
+    const seconds = Math.min(0.1, (now - this.#last) / 1000);
+    this.#last = now;
+    this.#draw(seconds);
+  };
+
+  #draw(seconds) {
+    const canvas = this.#node.querySelector("canvas"), pen = canvas.getContext("2d"), { scale, ratio, box } = this.#place;
+    pen.setTransform(1, 0, 0, 1, 0, 0);
+    pen.clearRect(0, 0, canvas.width, canvas.height);
+    if (this.#flat || this.#shown) {
+      pen.setTransform(scale * ratio, 0, 0, scale * ratio, box.x * ratio, box.y * ratio);
+      pen.lineCap = pen.lineJoin = "round";
+      const { solar, home, grid } = this.#view.cables;
+      for (const [name, cable] of Object.entries({ solar, home, grid, cable: grid })) {
+        // Without panels there is no cable from them.
+        if (name !== "solar" || this.#view.solar) this.#cable(pen, name, cable, seconds, 1 / scale);
+      }
+    }
+    if (this.#rain()) this.#drawRain(pen, canvas, seconds, ratio);
+    pen.globalAlpha = 1;
+  }
+
+  /** One cable and its light. `px` is the size of a pixel in units. */
+  #cable(pen, name, cable, seconds, px) {
+    const lane = this.#lanes[name], thin = name === "cable", hot = cable?.hot ? 1 : 0;
+    const line = (colour, alpha, width) => {
+      pen.strokeStyle = colour;
+      pen.globalAlpha = alpha;
+      pen.lineWidth = width * px;
+      pen.stroke();
+    };
+    pen.beginPath();
+    lane.points.forEach(([x, y], i) => (i ? pen.lineTo(x, y) : pen.moveTo(x, y)));
+    line("#15181b", 0.85, thin ? 1.8 : 3.4);
+    this.#states[name] = step(this.#states[name], cable, lane.length, seconds);
+    if (!cable) return;
+    const own = cable.gold > 0.5 ? GOLD : TNB[cable.tnb];
+    if (hot) line(own, 0.2, 13);
+    line(own, hot ? 1 : 0.5, (thin ? 1.3 : 1.9) * (1 + hot * 0.9));
+    if (this.#still()) {
+      for (const { x, y, angle } of arrows(lane, cable.back)) this.#arrow(pen, x, y, angle, own, px);
+      return;
+    }
+    const { power, pulses } = this.#states[name], tail = tailOf(power), at = (s) => pointAt(lane, cable.back ? lane.length - s : s);
+    for (const { head, id } of pulses) {
+      const colour = isGold(id, cable.gold) ? GOLD : TNB[cable.tnb];
+      for (let part = 0; part < 9; part++) {
+        const from = head - tail * (1 - part / 9), to = from + tail / 9, share = (part + 1) / 9;
+        if (to < 0 || from > lane.length) continue;
+        pen.beginPath();
+        pen.moveTo(...at(from));
+        pen.lineTo(...at(to));
+        line(colour, (0.16 + hot * 0.12) * share, 11 + hot * 5);
+        line(part < 7 ? colour : colour === GOLD ? "#fff6dd" : "#eef5ff", share * share, (thin ? 2.4 : 3.4) + hot * 1.6);
+      }
+    }
+  }
+
+  #arrow(pen, x, y, angle, colour, px) {
+    const corner = (turn, far) => [x + Math.cos(angle + turn) * far * px, y + Math.sin(angle + turn) * far * px];
+    pen.beginPath();
+    pen.moveTo(...corner(2.5, 8));
+    pen.lineTo(...corner(0, 6));
+    pen.lineTo(...corner(-2.5, 8));
+    for (const [ink, width] of [["#15181b", 6], [colour, 3]]) {
+      pen.strokeStyle = ink;
+      pen.globalAlpha = 1;
+      pen.lineWidth = width * px;
+      pen.stroke();
+    }
+  }
+
+  #drawRain(pen, { width, height }, seconds, ratio) {
+    this.#rained += seconds;
+    pen.setTransform(1, 0, 0, 1, 0, 0);
+    pen.strokeStyle = "#f2f6f8";
+    pen.lineWidth = ratio;
+    const strength = (this.#shown?.view ?? this.#view).weather === "storm" ? 1 : 0.6;
+    for (const near of [0, 1]) {
+      pen.globalAlpha = (near ? 0.5 : 0.26) * strength;
+      pen.beginPath();
+      DROPS.forEach(({ x, y, size }, i) => {
+        if (i % 2 !== near) return;
+        const fallen = y + this.#rained * size * 1.7, long = height * 0.035 * size;
+        const left = ((x + Math.floor(fallen) * 0.37) % 1) * width, top = (fallen % 1) * height * 1.1 - long;
+        pen.moveTo(left, top);
+        pen.lineTo(left - long * 0.16, top + long);
+      });
+      pen.stroke();
+    }
+  }
+}
