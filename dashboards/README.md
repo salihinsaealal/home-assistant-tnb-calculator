@@ -31,7 +31,7 @@ This is optional. Go to Settings > Devices & services > TNB Calculator > Configu
 | **Grid power sensor** | The power from TNB now, in W or kW. A positive number means buying, a negative one means selling |
 | **Grid power is negative when buying** | Turn this on if your sensor shows the opposite |
 | **Solar power sensor** | The power your panels make now, in W or kW. Leave empty without solar |
-| **Weather** | Shows clouds and rain |
+| **Weather source** | Any weather integration you have, such as Met.no, OpenWeatherMap or Pirate Weather. Shows clouds, rain, storms and haze. When empty, the sky is clear |
 
 They only change what the cards show, never your bill.
 
@@ -39,7 +39,7 @@ They only change what the cards show, never your bill.
 
 | Card | What it shows |
 |---|---|
-| `custom:tnb-home-card` | Your home, the power flow, the meter, and a flag close to or above the AFA limit |
+| `custom:tnb-home-card` | Your home, the power flow, and your usage against the AFA limit |
 | `custom:tnb-afa-card` | Your usage against the AFA limit |
 | `custom:tnb-bill-card` | The bill so far, line by line |
 | `custom:tnb-rates-card` | Today's peak and off-peak hours. Only shown with Time of Use |
@@ -51,13 +51,15 @@ They only change what the cards show, never your bill.
 - **Month** shows each billing cycle of a year. Tap a bar for its energy and bill, then **Show days** to open it. A month without a kept bill shows its energy only
 - The arrows go back as far as Home Assistant has the energy of your meter, or a bill is kept
 - **Peak colours and festive decorations** need Time of Use, so a Calendarific API key. There are decorations for Hari Raya, Chinese New Year, Deepavali, Merdeka and Malaysia Day
-- **Above the AFA limit**, the red light around the house runs for about 3 seconds when you open the page and when you pass the limit. Then only the flag, the red meter, the extra cost and a thin red border stay
+- **The light in the cables** moves with the power: more power, more and faster light. Gold is your solar power, orange is TNB at the peak rate, blue is TNB off-peak, and grey is TNB without Time of Use
+- **Close to the AFA limit**, the home card says beside the meter how much is left. **Above it**, the card says **AFA applies** with the extra cost, the power you buy glows brighter, and the usage over the limit is amber
 
 ### Settings of a card
 
 | In the editor | In YAML | |
 |---|---|---|
 | **Motion** | `motion: false` | Turns off the animations of this card |
+| **Drawing** | `drawing: flat` | Only for the home card. A flat house instead of the 3D one, for slow screens |
 | **Home to show** | `entry: <entry ID>` | Only if you have more than one TNB Calculator. Without it, the first one is shown |
 
 In a sections view, the house needs the full 12 columns of a section, and the other cards at least 9.

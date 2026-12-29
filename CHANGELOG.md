@@ -2,6 +2,39 @@
 
 All notable changes to TNB Calculator will be documented in this file.
 
+## [5.1.0] - Unreleased
+
+**New: a 3D house on the home card.** Bills are calculated as before.
+
+### Added
+- **A 3D house** with the light of the day: morning, day, evening and night. It has the decorations
+  for Hari Raya, Chinese New Year, Deepavali, Merdeka and Malaysia Day too.
+- **Light runs through every cable that carries power:** from the panels, through the home and the
+  meter, to or from TNB. More power means more and faster light. The colour says whose power it is:
+  gold is your solar power, orange is TNB at the peak rate, blue is TNB at the off-peak rate, and
+  grey is TNB when there is no peak rate.
+- **Watts beside the panels, the home and the TNB pole.** Below 340 px they are only under the picture.
+  For all of them, choose your grid and solar power sensors in Configure > **Dashboard cards**.
+- **Storms, haze and half-cloudy skies,** next to clouds and rain. In Configure > **Dashboard cards**,
+  **Weather source** takes any weather integration in your Home Assistant, such as Met.no,
+  OpenWeatherMap or Pirate Weather, which has the data of MerrySky.
+- **A bar with your usage** against the AFA limit, on the home card.
+- **A flat drawing for slow screens.** Edit the home card and set **Drawing** to **Flat**, or use
+  `drawing: flat` in YAML. The card also uses it by itself when the pictures do not load.
+
+### Changed
+- **The AFA limit is calmer.** The flag, the red light and the red border are gone, because usage in a
+  cycle never goes down again, so the alarm stayed on until the next bill. Now you are warned before
+  the limit, while you can still do something. After it, the card says **AFA applies** with the extra
+  cost, the power you buy glows brighter, and what is over the limit is amber.
+- The flat house has a modern look.
+- The first time you open **Dashboard cards** in Configure without anything chosen, it is already open.
+
+### Fixed
+- **Solar power was hard to follow:** it moved only on a short piece of cable, always at one speed. Now
+  it runs from the panels to your home and to TNB, faster with more power. It also moves while you
+  sell power without a solar sensor.
+
 ## [5.0.2] - 2026-12-26
 
 Bills are calculated as before.

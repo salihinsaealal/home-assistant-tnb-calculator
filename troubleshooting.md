@@ -104,10 +104,14 @@ Look at `number.tnb_calculator_afa_rate`. Its `source` attribute says where the 
 - **Solar** is only shown with an export sensor
 - While you edit the dashboard, both are visible and say why they are hidden
 
-### No Moving Dots or Watts on the House
+### No Moving Light or Watts on the House
 - Choose the **Grid power sensor** in Configure > **Dashboard cards**. It must report W or kW
 - If the house says "Selling to TNB" or "Sending out" while you buy, turn on **Grid power is negative when buying**
 - If you have solar, choose the **Solar power sensor** too. The home's use needs both
+
+### The House Is Flat, or the Dashboard Is Slow
+- The 3D house needs its pictures. If they do not load, the card shows a flat house and tries again by itself
+- On a slow screen, edit the home card and set **Drawing** to **Flat**
 
 ### No Peak Colours or Festive Decorations
 - Both need Time of Use, so a Calendarific API key

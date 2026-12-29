@@ -1,7 +1,7 @@
 // The house on the home card: which pictures it is made of, and the light that runs through its cables.
 // The pictures come from art/house/. Without them tnb-scene.js draws a flat house, with the same cables on it.
 
-export const VERSION = "5.0.2"; // Checked by tnb-cards.js.
+export const VERSION = "5.1.0"; // Checked by tnb-cards.js.
 
 // ---- the pictures ----
 

@@ -1,7 +1,7 @@
 // Words, numbers and states of the TNB Calculator cards. No browser needed; tested with node --test.
 // Text is plain: whoever puts it in HTML must escape it. Bills are not calculated here.
 
-export const VERSION = "5.0.2"; // Checked by tnb-cards.js.
+export const VERSION = "5.1.0"; // Checked by tnb-cards.js.
 const UNKNOWN = "—";
 const DIP = 50; // In W.
 const WATTS = { W: 1, kW: 1000 };

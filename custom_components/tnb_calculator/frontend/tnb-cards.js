@@ -4,7 +4,7 @@
 // Home Assistant shows "Configuration error" for a card that is not defined within 2 seconds. So this file
 // defines them all without waiting for anything, and they show a placeholder until the others are there.
 
-const VERSION = "5.0.2"; // The same in all four files, see Files.
+const VERSION = "5.1.0"; // The same in all four files, see Files.
 const DOCS = "https://github.com/salihinsaealal/home-assistant-tnb-calculator";
 const EDITOR = "tnb-card-editor";
 

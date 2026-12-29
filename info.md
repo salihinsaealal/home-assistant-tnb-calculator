@@ -25,7 +25,19 @@ A Home Assistant integration to calculate your TNB (Tenaga Nasional Berhad) elec
 - **Dashboard Included**: Animated cards for your home, bill, rates, history and solar, with nothing else to install
 - **Follows TNB's Calculator**: Bills are worked out the way TNB's own online calculator does it, for both ToU and non-ToU
 
-## What's New in v5.0.2
+## What's New in v5.1.0
+
+### A 3D house that shows where your power goes
+
+Bills are calculated as before.
+
+- **A 3D house** — It follows the time of day and your weather, with decorations on festive days.
+- **Light runs through the cables** — Gold is your solar power, orange is TNB at the peak rate, blue is TNB off-peak. More power means more and faster light. Choose your power sensors in Configure > **Dashboard cards**.
+- **Any weather integration works** — Choose it as **Weather source** in the same place. Clouds, rain, storms and haze are shown.
+- **A calmer AFA limit** — The red alarm and the flag are gone. You are warned before the limit, while you can still do something. After it, the card only says that AFA applies and what it costs.
+- **Slow screen?** — Edit the home card and set **Drawing** to **Flat**.
+
+## What's New in v5.0
 
 ### An animated dashboard, your own AFA rate, and tidy devices
 
@@ -101,7 +113,7 @@ The cards come with the integration. You need nothing else from HACS.
 4. Delete what is there and paste all of `tnb_calculator_cards.yaml`, from the `dashboards` folder on GitHub.
 5. Save, then close the editor.
 
-To show live power and weather on the house, go to Configure and open **Dashboard cards**. Peak colours and festive decorations need a Calendarific API key.
+To show live power and weather on the house, go to Configure and open **Dashboard cards**. On a slow screen, edit the home card and set **Drawing** to **Flat**. Peak colours and festive decorations need a Calendarific API key.
 
 ## Optional: Your Own AFA Rate Server
 

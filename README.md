@@ -22,7 +22,24 @@ Supports both Time of Use (ToU) and non-ToU tariffs with accurate monthly billin
 
 ---
 
-## What's New in v5.0.2
+## What's New in v5.1.0
+
+### A 3D house that shows where your power goes
+
+Bills are calculated as before.
+
+- **A 3D house** — It follows the time of day and your weather, with decorations on festive days. [Add the dashboard](#dashboard)
+- **Light runs through the cables** — Gold is your solar power, orange is TNB at the peak rate, blue is TNB off-peak. More power means more and faster light. Choose your power sensors in Configure > **Dashboard cards**.
+- **Any weather integration works** — Choose it as **Weather source** in the same place. Clouds, rain, storms and haze are shown.
+- **A calmer AFA limit** — The red alarm and the flag are gone. You are warned before the limit, while you can still do something. After it, the card only says that AFA applies and what it costs.
+- **Slow screen?** — Edit the home card and set **Drawing** to **Flat**.
+
+**Coming from v4.x?** Read the v5.0 release notes below before you update.
+
+All changes are in the [changelog](CHANGELOG.md).
+
+<details>
+ <summary><strong>v5.0 release notes</strong></summary>
 
 ### An animated dashboard, your own AFA rate, and tidy devices
 
@@ -45,7 +62,8 @@ Bills are calculated as in v4.5.1. Your entity IDs, their history and your total
 - **If you set the rate with `set_afa_rate`** and it is in use when you update, it becomes your own rate and stays until you remove it.
 - **If you go back to v4.5.x** with **Auto Fetch Tariffs** on, your own AFA rate and your link are lost at its next fetch.
 
-All changes are in the [changelog](CHANGELOG.md).
+</details>
+
 
 <details>
  <summary><strong>v4.5.1 release notes</strong></summary>
@@ -646,17 +664,19 @@ It works on a computer and on a phone, and also if you renamed your entities.
 | **Grid power sensor** | The power from TNB now, in W or kW. A positive number means buying |
 | **Grid power is negative when buying** | Turn this on if your sensor shows the opposite |
 | **Solar power sensor** | The power your panels make now, in W or kW. Leave empty without solar |
-| **Weather** | Shows clouds and rain |
+| **Weather source** | Any weather integration you have, such as Met.no, OpenWeatherMap or Pirate Weather. Shows clouds, rain, storms and haze. When empty, the sky is clear |
 
 None of these changes your bill.
 
 - **Peak colours and festive decorations** need Time of Use, so a Calendarific API key. There are decorations for Hari Raya, Chinese New Year, Deepavali, Merdeka and Malaysia Day
 - **Today's rates** is only shown with Time of Use, and **Solar** only with an export sensor
+- **The colours of the cables:** gold is your solar power, orange is TNB at the peak rate, blue is TNB off-peak, and grey is TNB without Time of Use
 - **To turn off motion**, edit a card and turn off **Motion**
+- **On a slow screen**, edit the home card and set **Drawing** to **Flat**
 
-**When you pass the AFA limit**, the house warns you and shows the extra cost:
+**The AFA limit:** the house tells you when you come close. After the limit it shows that AFA applies and the extra cost, and the power you buy glows brighter:
 
-<img src="https://raw.githubusercontent.com/salihinsaealal/home-assistant-tnb-calculator/master/images/dashboard-phone.webp" alt="The house card on a phone after the AFA limit is passed: red border, an AFA flag, and the extra cost on the bill" width="300"/>
+<img src="https://raw.githubusercontent.com/salihinsaealal/home-assistant-tnb-calculator/master/images/dashboard-phone.webp" alt="The house card on a phone after the AFA limit is passed: bright orange cables from TNB, the words AFA applies beside the meter, and the extra cost on the bill" width="300"/>
 
 More about each card, and dashboards in YAML mode: [dashboards/README.md](dashboards/README.md).
 
@@ -788,6 +808,7 @@ This integration is open source. Feel free to modify and share.
 
 ## Version History
 
+- v5.1.0: 3D house, power flowing through the cables, more weather, calmer AFA limit
 - v5.0.2: Day and Month in the History card, better layout, cards load on slow phones
 - v5.0.1: New icon
 - v5.0.0: Animated dashboard cards, own AFA rate, working AFA link, entities sorted into devices
