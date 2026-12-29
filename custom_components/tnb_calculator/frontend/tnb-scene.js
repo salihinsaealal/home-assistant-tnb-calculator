@@ -1,5 +1,6 @@
-// The house of the TNB Calculator cards: what it shows (sceneView), its drawing (sceneMarkup, SCENE_CSS),
-// and the two together (paint). No imports: the card passes in what tnb-core.js works out.
+// The flat house, for when the pictures of the 3D one are not there or not wanted: what it shows (sceneView),
+// its drawing (sceneMarkup, SCENE_CSS), and the two together (paint). tnb-house.js draws the cables and labels on it.
+// No imports: the card passes in what tnb-core.js works out.
 
 export const VERSION = "5.0.2"; // Checked by tnb-cards.js.
 
@@ -28,18 +29,6 @@ const WX = {
   haze: { day: ["#a99a83", "#dcc9a6"], cover: 0.75, veil: "#c9a56a", strength: 0.3, sun: 0.9, moon: 0.5 },
 };
 const NIGHT = ["#0c1320", "#222d3b"];
-// The AFA flag and the meter: below the limit, near it and over it.
-const FLAG = {
-  none: { mast: 215, shown: 0, cloth: ["#ffc02e", "#ee9a08"], edge: "#7a4a00", ink: "#2b1a00", knob: "#ffcf4d" },
-  near: { mast: 92, shown: 1, cloth: ["#ffc02e", "#ee9a08"], edge: "#7a4a00", ink: "#2b1a00", knob: "#ffcf4d" },
-  over: { mast: 0, shown: 1, cloth: ["#ff1f2d", "#b80012"], edge: "#ffffff", ink: "#ffffff", knob: "#ff2d2d" },
-};
-const METER = {
-  none: { rim: "#f3f5f6", face: "#141a20", track: "#36414b", ring: "#62a4ff", ink: "#c5ced6" },
-  near: { rim: "#ffc02e", face: "#141a20", track: "#36414b", ring: "#f2b84b", ink: "#c5ced6" },
-  over: { rim: "#ff2d2d", face: "#a30010", track: "#6e000b", ring: "#ffffff", ink: "#ffffff" },
-};
-const SELLING = "#ffc94d", PEAK = "#ff6f4a", OFF_PEAK = "#62a4ff", NOT_KNOWN = "#dfe6ec";
 const SOLAR_FROM = 40; // W. Less than this is only the inverter's own noise.
 
 const round = (value, digits) => Number(value.toFixed(digits));
@@ -57,40 +46,24 @@ function skyAt(hour) {
   return { colours: [top, middle, horizon], day, light, strength };
 }
 
-/** Whether a weather entity's condition comes with lightning. */
-export function hasLightning(condition) {
-  return ["lightning", "lightning-rainy", "pouring"].includes(condition);
-}
-
 /**
- * What the drawing shows.
- * `hour` is from sceneHour(), `weather` from weatherKind(), `lightning` from hasLightning(), `flow` from flow(),
- * `decoration` from decoration(), and `label` from limitText(): the flag says it when near the limit.
+ * What the drawing shows. `hour` is from sceneHour(), `weather` from weatherKind(), `flow` from flow(),
+ * and `decoration` from decoration().
  */
-export function sceneView({
-  hour: time, weather, lightning, usage, limit, over, near, label, solar, flow, peak, decoration, silent,
-}) {
+export function sceneView({ hour: time, weather, solar, flow, decoration }) {
   const hour = time % 24;
   const wx = WX[weather], clear = weather === "clear" || weather === "partly", rain = weather === "rain" || weather === "storm";
   const { colours, day, light, strength } = skyAt(hour);
   const low = hour > 17.3 || hour < 8; // The sun is near the horizon.
   const way = (hour - 7) / 12.3; // Of the sun, from east to west.
   const cloud = (night, white, grey) => mix(night, rain ? grey : white, 0.15 + day * 0.85);
-  const state = over ? "over" : near ? "near" : "none";
   const making = solar && flow.solar > SOLAR_FROM;
   const out = flow.dir === "out";
-  // Nothing counted by a meter that gives no reading is not 0. Just over the limit does not read as the limit.
-  const whole = Math.round(usage), about = silent && !usage ? "—"
-    : over && whole === limit ? Math.ceil(Math.round(usage * 1e6) / 1e5) / 10 : whole;
-  const used = limit > 0 ? (usage / limit) * 100 : usage > 0 ? 100 : 0;
   return {
     title: [
       solar ? "House with solar panels." : "House.",
       making && "The panels are making power.",
       flow.dir && (out ? "Power flows out to TNB." : "Power flows in from TNB."),
-      about === "—" ? "The usage is not known." : `${about} of ${limit} kWh ${silent ? "counted so far" : "used"}.`,
-      over && "The red flag is up: usage is over the AFA limit.",
-      near && !over && `The amber flag is at half mast: ${label} before the AFA limit.`,
     ].filter(Boolean).join(" "),
     // Bad weather hides the colours of the sky.
     sky: colours.map((c, i) => mix(c, mix(NIGHT[i && 1], wx.day[i && 1], day), wx.cover)),
@@ -111,7 +84,7 @@ export function sceneView({
       shade: cloud("#222c42", "#cfdde6", "#5e6c77"),
     },
     rain,
-    bolt: Boolean(lightning),
+    bolt: weather === "storm",
     birds: clear && day > 0.6,
     sway: rain ? 1.3 : 6, // Seconds a palm takes to swing over.
     light: { colour: light, opacity: round(strength, 3) },
@@ -119,16 +92,6 @@ export function sceneView({
     windows: round(Math.max(rain ? 0.75 : 0, within(1.25 - day * 1.6, 0, 1)), 3),
     panels: Boolean(solar),
     shine: Boolean(solar) && clear && day > 0.8,
-    solarDots: Boolean(making),
-    // Speed in steps, because each change of it makes the dots jump. Null when nothing flows or nobody knows.
-    gridDots: flow.dir && {
-      colour: out ? SELLING : peak === null ? NOT_KNOWN : peak ? PEAK : OFF_PEAK,
-      out,
-      seconds: round(2.2 - Math.min(1.5, Math.abs(flow.grid) / 1100), 1),
-    },
-    flag: { ...FLAG[state], text: over ? `OVER ${limit}` : near ? label : "" },
-    meter: { ...METER[state], usage: String(about), limit: `of ${limit}`, full: round(within(used, 0, 100), 2) },
-    over: Boolean(over),
     decoration,
   };
 }
@@ -239,11 +202,11 @@ const stripe = (_, i) => `<rect y="${i * 5}" width="112" height="5" fill="${i % 
 const many = (draw, ...places) => places.map((place) => draw(...[place].flat())).join("");
 
 const DECORATIONS = `
-<g data-p="cny" hidden><ellipse cx="654" cy="364" rx="110" ry="42" fill="url(#alarm)" opacity="0.7"/>
+<g data-p="cny" hidden><ellipse cx="654" cy="364" rx="110" ry="42" fill="url(#ember)" opacity="0.7"/>
 ${many(lantern, [592, 350], [626, 350], [684, 350], [718, 350], [344, 256], [506, 256], [592, 256])}${many(orangeTree, 500, 580)}</g>
 <g data-p="raya" hidden>${many(ketupat, 604, 638, 672, 700)}
 ${many(torch, [330, 430, 470], [400, 440, 482], [470, 446, 490], [540, 452, 498], [842, 450, 494], [905, 444, 486])}</g>
-<g data-p="dee" hidden><g transform="translate(672 492) scale(1.35 0.52)"><circle r="50" fill="#7a2f8f"/><circle r="50" fill="none" stroke="#ffffff" stroke-width="2.5"/>${
+<g data-p="dee" hidden><g transform="translate(636 492) scale(1 0.42)"><circle r="50" fill="#7a2f8f"/><circle r="50" fill="none" stroke="#ffffff" stroke-width="2.5"/>${
   Array.from({ length: 12 }, petal).join("")}<circle r="8" fill="#fff3c4"/></g>
 ${many(oilLamp, [590, 470], [762, 470], [580, 518], [790, 520], [516, 430], [562, 430])}</g>
 <g data-p="mer" hidden><rect x="228" y="262" width="5" height="188" rx="2" fill="#e8ecee"/><circle cx="230.5" cy="260" r="5" fill="#ffcf4d"/>
@@ -257,13 +220,6 @@ const drops = (list, width, opacity, name) => {
   return `<g class="${name}" stroke="#dbe9f2" stroke-width="${width}" opacity="${opacity}"><path d="${path}"/><path transform="translate(151 -540)" d="${path}"/></g>`;
 };
 
-// Each dot with a soft glow around it. Without a colour here it takes the group's.
-const dots = (path, wide, narrow, glowing = "", colour = "") =>
-  `<path class="dots" d="${path}"${glowing} stroke-width="${wide}" opacity="0.3"/><path class="dots" d="${path}"${colour} stroke-width="${narrow}"/>`;
-const CABLE = "M905 204 C880 262 838 268 800 292"; // Pole to meter.
-const INLET = "M764 356 C748 372 738 372 720 366"; // Meter to house.
-const FROM_ROOF = "M548 226 C590 232 604 256 604 286 V352 H700 C712 352 716 360 720 366";
-
 /** The drawing, once per card. Everything that changes has a data-p name, and paint() fills it in. */
 export function sceneMarkup() {
   return `<div class="scene"><svg data-p="scene" viewBox="0 0 1200 540" preserveAspectRatio="xMidYMid slice" role="img">
@@ -272,13 +228,11 @@ export function sceneMarkup() {
 <linearGradient id="sky" ${down}><stop data-p="sky-0" offset="0"/><stop data-p="sky-1" offset="0.55"/><stop data-p="sky-2" offset="0.85"/></linearGradient>
 <radialGradient id="scrim" gradientUnits="userSpaceOnUse" cx="120" cy="20" r="560" gradientTransform="translate(0 8) scale(1 0.42)"><stop offset="0" stop-color="#08182e" stop-opacity="0.5"/><stop offset="0.55" stop-color="#08182e" stop-opacity="0.3"/><stop offset="1" stop-color="#08182e" stop-opacity="0"/></radialGradient>
 ${gradient("hill-far", "#8fb4c9", "#b9d3da")}${gradient("hill-near", "#5d9399", "#8fbcae")}${gradient("lawn", "#7db35c", "#3f7d45")}
-${gradient("roof", "#d9785a", "#a9472f")}${gradient("wall", "#fbf4e6", "#ecdfc8")}${gradient("drive", "#d8d2c6", "#b3aca0")}
+${gradient("coal", "#56606a", "#333a41")}${gradient("slats", "#bd8350", "#94602f")}${gradient("drive", "#d8d2c6", "#b3aca0")}
 ${gradient("glass", "#bfe3ee", "#5f9db4", `x1="0" y1="0" x2="1" y2="1"`)}${gradient("panel", "#3d6fb8", "#142a5c", `x1="1" y1="0" x2="0" y2="1"`)}
 ${gradient("car", "#f4f6f8", "#aeb9c4")}${gradient("trunk", "#6f5641", "#a88662", `x1="0" y1="0" x2="1" y2="0"`)}
 <radialGradient id="halo" class="halo"><stop offset="0" stop-opacity="0.85"/><stop offset="0.35" stop-opacity="0.32"/><stop offset="1" stop-opacity="0"/></radialGradient>
-${glow("moonlight", "#dfe8ff", 0.45)}${glow("warm", "#ffd27a", 0.75)}${glow("alarm", "#ff5a3c", 0.55)}
-<radialGradient id="danger" cx="0.62" cy="0.55" r="0.75"><stop offset="0.25" stop-color="#ff1a1a" stop-opacity="0"/><stop offset="0.7" stop-color="#e00812" stop-opacity="0.38"/><stop offset="1" stop-color="#a80010" stop-opacity="0.8"/></radialGradient>
-<linearGradient id="cloth" x1="0" y1="0" x2="1" y2="0.12"><stop class="fold" offset="0"/><stop class="cloth" offset="0.3"/><stop class="fold" offset="0.6"/><stop class="cloth" offset="1"/></linearGradient>
+${glow("moonlight", "#dfe8ff", 0.45)}${glow("warm", "#ffd27a", 0.75)}${glow("ember", "#ff5a3c", 0.55)}
 </defs>
 <rect width="1200" height="540" fill="url(#sky)"/>
 <g data-p="stars" fill="#ffffff">${each(STARS, star)}</g>
@@ -298,24 +252,20 @@ ${bush("#3b7a55", "#5a9c66", ...TREES[0])}
 <path d="M592 440 H704 L800 540 H560Z" fill="url(#drive)"/><path d="M584 474 H732 M572 506 H764" stroke="#9c958a" stroke-width="1.5" opacity="0.7"/>
 <ellipse cx="520" cy="444" rx="240" ry="14" fill="#1f4a2e" opacity="0.45"/>
 ${bush("#2f7043", "#4f9958", ...TREES[1])}
-<!-- house -->
-<rect x="352" y="232" width="226" height="106" fill="url(#wall)"/><path d="M352 232 H578 V250 H352Z" fill="#cdbb9b"/><path d="M352 232 H374 V440 H352Z" fill="#d9cab0"/>
-<rect x="352" y="332" width="240" height="108" fill="url(#wall)"/><rect x="352" y="332" width="240" height="7" fill="#c6b392"/><path d="M352 338 H374 V440 H352Z" fill="#d6c6aa"/>
-<rect x="346" y="432" width="250" height="10" fill="#9c9184"/>
-<rect x="520" y="250" width="58" height="84" fill="#a56a43"/><path d="M529 250 V334 M538 250 V334 M547 250 V334 M556 250 V334 M565 250 V334" stroke="#7f4c2e" stroke-width="2"/>
-<rect x="388" y="260" width="112" height="60" rx="2" fill="#4a4038"/><rect x="392" y="264" width="104" height="52" fill="url(#glass)"/><path d="M404 316 L436 264 H454 L423 316Z" fill="#ffffff" opacity="0.28"/><path d="M427 264 V316" stroke="#4a4038" stroke-width="3"/><path d="M461 264 V316" stroke="#4a4038" stroke-width="3"/><rect x="385" y="320" width="118" height="5" fill="#fffaf0"/>
-<rect x="388" y="354" width="100" height="64" rx="2" fill="#4a4038"/><rect x="392" y="358" width="92" height="56" fill="url(#glass)"/><path d="M403 414 L431 358 H447 L420 414Z" fill="#ffffff" opacity="0.28"/><path d="M438 358 V414" stroke="#4a4038" stroke-width="3"/><rect x="385" y="418" width="106" height="5" fill="#fffaf0"/>
-<rect x="516" y="352" width="46" height="82" fill="#4a4038"/><rect x="520" y="356" width="27" height="78" fill="#8a4f2d"/><rect x="549" y="356" width="10" height="78" fill="url(#glass)"/><path d="M525 366 H542 M525 380 H542 M525 394 H542 M525 408 H542" stroke="#6b3a20" stroke-width="2"/><circle cx="543" cy="398" r="2.2" fill="#f2d28a"/>
-<rect x="508" y="434" width="62" height="7" fill="#c9bfae"/>
-<path d="M326 240 L382 152 H556 L606 240Z" fill="url(#roof)"/><path d="M326 240 L382 152 L390 152 L350 240Z" fill="#8d3825"/>
-<path d="M382 163 H562 M378 174 H568 M374 185 H575 M369 196 H581 M365 207 H587 M361 218 H594 M357 229 H600" stroke="#8d3825" stroke-width="1.3" opacity="0.55"/>
-<path d="M380 152 H558" stroke="#f0a98d" stroke-width="5" stroke-linecap="round"/><path d="M322 240 H610 V248 H322Z" fill="#6d3021"/>
+<!-- house and carport -->
+<path d="M334 236 L390 148 H556 L604 236Z" fill="url(#coal)"/><path d="M362 192 L356 236 M390 148 L334 236" stroke="#6e7983" stroke-width="1.2" opacity=".6"/><path d="M388 148 H558" stroke="#8b97a1" stroke-width="4" stroke-linecap="round"/>
 ${panels()}
-<!-- porch and car -->
-<rect x="592" y="338" width="122" height="102" fill="#8f836f"/><rect x="592" y="338" width="122" height="26" fill="#6f6555"/>
-<ellipse cx="656" cy="438" rx="58" ry="6" fill="#3c372f" opacity="0.6"/><path d="M600 424 C599 408 606 402 620 400 C630 384 642 378 662 378 C682 378 692 386 700 400 C710 402 713 410 712 424 C712 430 708 432 704 432 H608 C603 432 600 430 600 424Z" fill="url(#car)"/><path d="M628 400 C636 388 644 384 656 384 V400Z M661 384 C676 384 684 390 691 400 H661Z" fill="#334a5c"/><path d="M602 414 H711" stroke="#8b97a3" stroke-width="1.5"/><rect x="601" y="408" width="9" height="5" rx="2" fill="#ffe9a8"/><rect x="704" y="408" width="8" height="5" rx="2" fill="#d2432f"/><g fill="#22272c"><circle cx="624" cy="431" r="10"/><circle cx="689" cy="431" r="10"/></g><g fill="#c3ccd4"><circle cx="624" cy="431" r="5"/><circle cx="689" cy="431" r="5"/></g>
-<rect x="708" y="338" width="12" height="102" fill="#f7eedd"/><rect x="708" y="338" width="4" height="102" fill="#cfbf9f"/><rect x="588" y="338" width="10" height="102" fill="#e4d6bc"/>
-<path d="M574 334 L606 288 H700 L734 334Z" fill="url(#roof)"/><path d="M596 303 H711 M586 318 H722" stroke="#8d3825" stroke-width="1.3" opacity="0.55"/><path d="M604 288 H702" stroke="#f0a98d" stroke-width="4" stroke-linecap="round"/><rect x="570" y="334" width="168" height="8" fill="#6d3021"/>
+
+<rect x="360" y="336" width="228" height="104" fill="#d5d0c6"/><path d="M360 372 H588 M360 406 H588" stroke="#bdb7ab" stroke-width="1"/><rect x="350" y="432" width="246" height="9" fill="#4a5158"/>
+<rect x="384" y="350" width="108" height="82" fill="#262c31"/><rect x="388" y="354" width="100" height="74" fill="url(#glass)"/><path d="M400 428 L432 354 H450 L419 428Z" fill="#fff" opacity=".25"/><path d="M438 354 V428" stroke="#262c31" stroke-width="3"/>
+<rect x="512" y="350" width="50" height="84" fill="#262c31"/><rect x="516" y="354" width="31" height="80" fill="url(#slats)"/><path d="M522 354 V434 M528 354 V434 M534 354 V434 M540 354 V434" stroke="#6f4626" stroke-width="1.4"/><rect x="541" y="378" width="2.6" height="34" rx="1.3" fill="#e8ecee"/><rect x="549" y="354" width="10" height="80" fill="url(#glass)"/><rect x="500" y="434" width="76" height="7" fill="#e4e0d7"/>
+<rect x="360" y="338" width="228" height="13" fill="#000" opacity=".2"/>
+<rect x="340" y="234" width="256" height="106" fill="#f8f8f5"/><path d="M340 334 H596 V340 H340Z" fill="#c3c7c7"/><rect x="350" y="244" width="236" height="86" fill="#343b42"/><rect x="350" y="244" width="236" height="7" fill="#000" opacity=".3"/>
+<rect x="388" y="260" width="112" height="60" fill="#1f252a"/><rect x="392" y="264" width="104" height="52" fill="url(#glass)"/><path d="M404 316 L436 264 H454 L423 316Z" fill="#fff" opacity=".28"/><path d="M427 264 V316 M461 264 V316" stroke="#1f252a" stroke-width="3"/>
+<rect x="512" y="244" width="74" height="86" fill="url(#slats)"/><path d="M518.200 244 V330 M524.400 244 V330 M530.600 244 V330 M536.800 244 V330 M543 244 V330 M549.200 244 V330 M555.400 244 V330 M561.600 244 V330 M567.800 244 V330 M574 244 V330 M580.200 244 V330" stroke="#6b4322" stroke-width="2"/>
+<rect x="596" y="336" width="130" height="104" fill="#a9a499"/><path d="M604 336 V440 M616 336 V440 M628 336 V440 M640 336 V440 M652 336 V440 M664 336 V440 M676 336 V440 M688 336 V440 M700 336 V440 M712 336 V440" stroke="#8d6a45" stroke-width="5" opacity=".75"/><rect x="596" y="336" width="130" height="22" fill="#000" opacity=".25"/>
+<ellipse cx="660" cy="438" rx="62" ry="6" fill="#2b2f31" opacity=".6"/><path d="M600 422 C598 410 606 404 622 401 C636 386 652 380 670 381 C688 382 700 392 708 403 C717 406 719 414 717 424 C717 430 713 432 709 432 H608 C603 432 600 428 600 422Z" fill="url(#car)"/><path d="M630 401 C641 389 653 385 666 385 V401Z M671 385 C684 386 693 393 699 402 L671 401Z" fill="#1f2d37"/><path d="M601 412 H616" stroke="#fff6d8" stroke-width="3" stroke-linecap="round"/><path d="M710 411 H717" stroke="#ff4a3d" stroke-width="3" stroke-linecap="round"/><g fill="#171b1f"><circle cx="626" cy="430" r="11"/><circle cx="691" cy="430" r="11"/></g><g fill="#aab4bc"><circle cx="626" cy="430" r="6.500"/><circle cx="691" cy="430" r="6.500"/></g>
+<rect x="722" y="334" width="6" height="106" fill="#2b3238"/><rect x="590" y="320" width="150" height="14" rx="1" fill="url(#coal)"/><rect x="594" y="334" width="142" height="4" fill="#a8703f"/>
 ${bush("#2f7043", "#5aa55c", ...TREES[2])}
 <g fill="#e84f6b">${circles("384 428 3.2,402 432 3.2,424 426 3.2,446 431 3.2,468 427 3.2,488 432 3.2,312 414 3.2,334 408 3.2")}</g>
 <!-- pole and palms -->
@@ -325,42 +275,27 @@ ${bush("#1f5c38", "#3a8449", ...TREES[3])}${bush("#1f5c38", "#3a8449", ...TREES[
 <!-- light, and what shines through it -->
 <rect data-p="light" width="1200" height="540"/><rect data-p="veil" width="1200" height="540"/>
 <g data-p="moon"><circle cx="880" cy="104" r="110" fill="url(#moonlight)"/><path d="M890 72 A33 33 0 1 0 912 118 A27 27 0 0 1 890 72Z" fill="#f4efd9"/></g>
-<g data-p="windows"><ellipse cx="444" cy="300" rx="130" ry="80" fill="url(#warm)"/><ellipse cx="438" cy="396" rx="120" ry="70" fill="url(#warm)"/><ellipse cx="654" cy="396" rx="100" ry="66" fill="url(#warm)"/><rect x="392" y="264" width="104" height="52" fill="#ffd98c"/><path d="M392 264 h15 q-4 31 -10 52 h-4Z M496 264 h-15 q4 31 10 52 h4Z" fill="#e9a95a"/><path d="M427 264 V316" stroke="#4a4038" stroke-width="3"/><path d="M461 264 V316" stroke="#4a4038" stroke-width="3"/><rect x="392" y="358" width="92" height="56" fill="#ffd98c"/><path d="M392 358 h13 q-4 34 -9 56 h-4Z M484 358 h-13 q4 34 9 56 h4Z" fill="#e9a95a"/><path d="M438 358 V414" stroke="#4a4038" stroke-width="3"/><rect x="549" y="356" width="10" height="78" fill="#ffd98c"/><circle cx="654" cy="346" r="4" fill="#fff1c9"/></g>
+<g data-p="windows"><ellipse cx="444" cy="300" rx="130" ry="80" fill="url(#warm)"/><ellipse cx="438" cy="396" rx="120" ry="70" fill="url(#warm)"/><ellipse cx="654" cy="396" rx="100" ry="66" fill="url(#warm)"/><rect x="392" y="264" width="104" height="52" fill="#ffd98c"/><path d="M392 264 h15 q-4 31 -10 52 h-4Z M496 264 h-15 q4 31 10 52 h4Z" fill="#e9a95a"/><path d="M427 264 V316" stroke="#4a4038" stroke-width="3"/><path d="M461 264 V316" stroke="#4a4038" stroke-width="3"/><rect x="388" y="354" width="100" height="74" fill="#ffd98c"/><path d="M388 354 h14 q-4 44 -10 74 h-4Z M488 354 h-14 q4 44 10 74 h4Z" fill="#e9a95a"/><path d="M438 354 V428" stroke="#262c31" stroke-width="3"/><rect x="549" y="354" width="10" height="80" fill="#ffd98c"/><circle cx="654" cy="346" r="4" fill="#fff1c9"/></g>
 ${DECORATIONS}
-<!-- AFA flag -->
-<ellipse cx="746" cy="447" rx="14" ry="4" fill="#1f4a2e" opacity="0.45"/><rect x="743" y="140" width="6" height="306" rx="3" fill="#dfe5e9"/><rect x="743" y="140" width="2.4" height="306" rx="1.2" fill="#98a3ac"/><circle data-p="knob" cx="746" cy="138" r="6.5"/>
-<g data-p="flag" class="mast"><g class="flap" style="transform-origin: 743px 184px"><path data-p="flag-edge" d="M743 150 C716 138 694 164 664 152 C642 143 622 152 604 146 L618 183 L604 220 C622 226 642 217 664 226 C694 238 716 212 743 224Z" fill="url(#cloth)" stroke-width="2.5" stroke-linejoin="round"/><g data-p="flag-ink" text-anchor="middle" font-weight="700"><text x="683" y="192" font-size="36">AFA</text><text data-p="flag-text" x="683" y="211" font-size="15"></text></g></g></g>
-<!-- power -->
-<path d="${CABLE}" stroke="#2c373d" stroke-width="3" fill="none"/>
-<g data-p="grid-dots" fill="none" hidden>${dots(CABLE, 15, 8)}${dots(INLET, 15, 8)}</g>
-<g data-p="solar-dots" fill="none" hidden>${dots(FROM_ROOF, 14, 7, ` stroke="#ffc94d"`, ` stroke="#ffd75e"`)}</g>
-<!-- meter -->
-<g data-p="alarm" hidden><circle cx="800" cy="338" r="92" fill="url(#alarm)" opacity="0.7"/></g>
-<g fill="none" stroke="#ff2a2a" stroke-width="7"><circle class="ping" cx="800" cy="338" r="54"/><circle class="ping late" cx="800" cy="338" r="54"/></g>
-<ellipse cx="800" cy="445" rx="26" ry="6" fill="#1f4a2e" opacity="0.45"/><rect x="793" y="376" width="14" height="68" fill="#515c65"/><rect x="793" y="376" width="5" height="68" fill="#3a434a"/><circle data-p="rim" cx="800" cy="338" r="52"/><circle data-p="face" cx="800" cy="338" r="47"/>
-<circle data-p="track" cx="800" cy="338" r="39" fill="none" stroke-width="8"/><circle data-p="ring" class="ring" cx="800" cy="338" r="39" fill="none" stroke-width="8" stroke-linecap="round" pathLength="100" stroke-dasharray="0 100" transform="rotate(-90 800 338)"/>
-<g text-anchor="middle"><text data-p="usage" x="800" y="342" font-size="25" font-weight="700" fill="#ffffff"></text><text data-p="limit" x="800" y="358" font-size="12.5" font-weight="600"></text></g>
+<!-- box on the wall, and meter -->
+<rect x="568" y="362" width="32" height="42" rx="5" fill="#f5f7f8" stroke="#59656e" stroke-width="2"/><rect x="576" y="370" width="16" height="8" rx="2" fill="#1d4f38"/>
+<ellipse cx="800" cy="445" rx="26" ry="6" fill="#1f4a2e" opacity="0.45"/><rect x="794" y="396" width="12" height="48" fill="#515c65"/><rect x="794" y="396" width="4" height="48" fill="#3a434a"/><rect x="775" y="344" width="50" height="58" rx="6" fill="#f5f7f8" stroke="#59656e" stroke-width="2"/><rect x="783" y="353" width="34" height="18" rx="2" fill="#26323a"/><path d="M786 380 H814 M786 388 H806" stroke="#aab4bc" stroke-width="2.5"/>
 <g data-p="rain" hidden><g fill="#c4dbe6" opacity="0.45">${ellipses("640 512 54 7,446 496 42 5,884 504 48 6")}</g>${drops(RAIN, 1.8, 0.6, "rain")}${drops(RAIN_FAR, 1.2, 0.4, "rain-far")}</g>
-<rect class="glow" width="1200" height="540" fill="url(#danger)"/>
 <g data-p="birds" hidden><path class="drift" d="M430 118 q8 -9 14 0 q7 -9 14 0 M480 96 q7 -8 12 0 q6 -8 12 0 M512 126 q6 -7 11 0 q5 -7 11 0" stroke="#22394a" stroke-width="2.2" fill="none" stroke-linecap="round"/></g>
 </svg></div>`;
 }
 
 /**
  * Styles of the drawing. On an element around it, these classes work:
- * `breathing` runs the red once (3 s), here and on a card's own `.glow` layer; it only makes sense over the limit.
- * `paused` holds everything where it is. `still` stops all movement and the red, as prefers-reduced-motion does.
+ * `paused` holds everything where it is. `still` stops all movement, as prefers-reduced-motion does.
  */
 export const SCENE_CSS = `
 .scene { container-type: inline-size; }
-/* The last height keeps the meter and the whole house in view on a very narrow card. */
-.scene svg { display: block; width: 100%; height: 360px; height: clamp(min(360px, 96cqw), 45cqw, 554px); }
+.scene svg { display: block; width: 100%; height: 100%; }
 .scene [hidden] { display: none; }
 .scene .cloud { fill: var(--cloud); }
 .scene .shade { fill: var(--shade); }
 .scene .halo stop { stop-color: var(--halo); }
-.scene .cloth { stop-color: var(--cloth); }
-.scene .fold { stop-color: var(--fold); }
 .scene .twinkle { animation: twinkle 3s ease-in-out infinite alternate; }
 .scene .drift { animation: drift 26s ease-in-out infinite alternate; }
 .scene .drift-slow { animation: drift 38s ease-in-out infinite alternate-reverse; }
@@ -369,27 +304,12 @@ export const SCENE_CSS = `
 .scene .sway { animation: sway var(--sway, 6s) ease-in-out infinite alternate; }
 .scene .flame { animation: flame .5s ease-in-out infinite alternate; }
 .scene .flutter { animation: flutter 1.8s ease-in-out infinite alternate; }
-.scene .flap { animation: flutter 1.1s ease-in-out infinite alternate; }
-.scene .mast {
-  transform: translateY(var(--mast, 215px)); opacity: var(--shown, 0);
-  transition: transform 1.4s cubic-bezier(.3, 1.25, .5, 1), opacity .5s;
-}
-.scene .dots {
-  stroke-dasharray: 0 26; stroke-linecap: round;
-  animation: flow var(--seconds, 1.2s) linear infinite var(--direction, normal);
-}
-.scene .ring { transition: stroke-dasharray .8s, stroke .4s; }
 .scene .rain { animation: fall 1s linear infinite; }
 .scene .rain-far { animation: fall 1.5s linear infinite; }
-.scene .ping { opacity: 0; transform-origin: 800px 338px; }
-.glow { opacity: 0; }
-.breathing .ping { animation: ping 1.2s ease-out 2; }
-.breathing .late { animation-delay: .6s; }
-.breathing .glow { animation: glow 3s ease-in-out 1; }
-.paused .scene *, .paused .glow { animation-play-state: paused !important; }
-.still .scene *, .still .glow { animation: none !important; transition: none !important; }
+.paused .scene * { animation-play-state: paused !important; }
+.still .scene * { animation: none !important; transition: none !important; }
 @media (prefers-reduced-motion: reduce) {
-  .scene *, .glow { animation: none !important; transition: none !important; }
+  .scene * { animation: none !important; transition: none !important; }
 }
 @keyframes twinkle { from { opacity: .25; } to { opacity: 1; } }
 @keyframes drift { from { transform: translateX(-26px); } to { transform: translateX(30px); } }
@@ -398,13 +318,7 @@ export const SCENE_CSS = `
 @keyframes sway { from { transform: rotate(-1.6deg); } to { transform: rotate(2deg); } }
 @keyframes flame { from { transform: scale(.9, .86); } to { transform: scale(1.05, 1.12); } }
 @keyframes flutter { from { transform: skewY(-3deg); } to { transform: skewY(3deg); } }
-@keyframes flow { from { stroke-dashoffset: 26; } to { stroke-dashoffset: 0; } }
 @keyframes fall { to { transform: translate(-151px, 540px); } }
-@keyframes ping { from { transform: scale(1); opacity: .9; } to { transform: scale(2.1); opacity: 0; } }
-@keyframes glow {
-  0% { opacity: 0; } 18% { opacity: 1; } 36% { opacity: .3; } 54% { opacity: 1; }
-  72% { opacity: .3; } 84% { opacity: .75; } 100% { opacity: 0; }
-}
 `;
 
 // ---- the two together ----
@@ -433,12 +347,11 @@ export function paint(root, view) {
     const node = part(name);
     if (node.textContent !== text) node.textContent = text;
   };
-  const { sun, clouds, light, veil, gridDots, flag, meter } = view;
+  const { sun, clouds, light, veil } = view;
 
   write("title", view.title);
   style("scene", {
     "--halo": sun.halo, "--cloud": clouds.colour, "--shade": clouds.shade, "--sway": `${view.sway}s`,
-    "--cloth": flag.cloth[0], "--fold": flag.cloth[1],
   });
   view.sky.forEach((colour, i) => set(`sky-${i}`, { "stop-color": colour }));
   fade("stars", view.stars);
@@ -453,27 +366,4 @@ export function paint(root, view) {
   set("veil", { fill: veil.colour, opacity: veil.opacity });
   fade("windows", view.windows);
   for (const name of ["raya", "cny", "dee", "mer"]) show(name, view.decoration === name);
-
-  show("solar-dots", view.solarDots);
-  show("grid-dots", gridDots);
-  if (gridDots) {
-    set("grid-dots", { stroke: gridDots.colour });
-    style("grid-dots", { "--seconds": `${gridDots.seconds}s`, "--direction": gridDots.out ? "reverse" : "normal" });
-  }
-
-  style("flag", { "--mast": `${flag.mast}px`, "--shown": flag.shown });
-  set("flag-edge", { stroke: flag.edge });
-  set("flag-ink", { fill: flag.ink });
-  write("flag-text", flag.text);
-  set("knob", { fill: flag.knob });
-
-  show("alarm", view.over);
-  set("rim", { fill: meter.rim });
-  set("face", { fill: meter.face });
-  set("track", { stroke: meter.track });
-  // At 0 the round end of the line would still show as a dot.
-  set("ring", { stroke: meter.ring, "stroke-dasharray": `${meter.full} 100`, opacity: meter.full > 0 ? 1 : 0 });
-  write("usage", meter.usage);
-  write("limit", meter.limit);
-  set("limit", { fill: meter.ink });
 }

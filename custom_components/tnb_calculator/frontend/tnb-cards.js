@@ -385,6 +385,10 @@ export class TnbCard extends HTMLElement {
     return this.#preview;
   }
 
+  get config() {
+    return this.#config;
+  }
+
   /** Motion is turned off for this card. */
   get motionless() {
     return [false, "off"].includes(this.#config?.motion);
@@ -560,11 +564,11 @@ class HomeCard extends TnbCard {
     .all { display: flex; flex-direction: column; border-radius: inherit; }
     /* The same height for both drawings, and before there is one. */
     .house {
-      flex: none; position: relative; overflow: hidden; height: min(440px, 110cqw);
+      flex: none; position: relative; overflow: hidden; height: calc(min(440px, 110cqw) + var(--more, 0px));
       border-radius: calc(var(--radius) - var(--border)) calc(var(--radius) - var(--border)) 0 0;
     }
     @container (min-width: 700px) { .house { height: clamp(440px, 47cqw, 600px); } }
-    .flat .scene, .flat .scene svg { height: 100%; }
+    .flat .scene { height: 100%; }
     /* Not see-through: the words over it must stay readable. */
     .stale .box, .stale .flat { filter: saturate(.2); }
     .words { position: absolute; left: var(--side); right: var(--side); top: 10px; font-size: 13px; }
@@ -630,7 +634,7 @@ class HomeCard extends TnbCard {
   fill({ data, settings, states, now, zone }) {
     const flow = core.flow({ data, settings, states }), { over } = data;
     const limit = core.limitText(data), { title, line } = core.headline(data, flow, now, zone), bar = core.limitBar(data);
-    const condition = states[settings.weather]?.state, peak = core.isPeak(data, now, zone), silent = data.meters?.import?.ok === false;
+    const peak = core.isPeak(data, now, zone), silent = data.meters?.import?.ok === false;
     this.write("title", title);
     this.write("line", line);
     this.write("limit", limit.title);
@@ -644,16 +648,14 @@ class HomeCard extends TnbCard {
     this.flag("uncounted", silent); // The import meter's. The picture has nothing of the export meter.
 
     const place = {
-      hour: core.sceneHour(now, states["sun.sun"], zone), weather: core.weatherKind(condition), solar: data.solar,
+      hour: core.sceneHour(now, states["sun.sun"], zone), weather: core.weatherKind(states[settings.weather]?.state), solar: data.solar,
       decoration: core.decoration(core.holidayNow(data, now, zone)),
     };
-    this.#scene = scene.sceneView({
-      ...place, lightning: scene.hasLightning(condition), usage: data.usage, limit: data.limit.value, over: false, near: false, label: "", silent, flow, peak,
-    });
+    this.#scene = scene.sceneView({ ...place, flow });
     this.#paint();
     this.#house.update({
       ...place, title: this.#scene.title, cables: core.cables(flow, { solar: data.solar, peak, over }),
-      labels: this.#labels(data, settings, flow), tag: core.limitTag(data), still: this.motionless, flat: false,
+      labels: this.#labels(data, settings, flow), tag: core.limitTag(data), still: this.motionless, flat: this.config.drawing === "flat",
     });
     this.list(this.shadowRoot.querySelector(".stats"), STAT, this.#stats(data, settings, flow, peak, core.rateNow(data, now, zone)), (node, [name, value, colour]) => {
       const [dt, dd] = node.children;
@@ -1572,14 +1574,16 @@ class SolarCard extends TnbCard {
 
 // ---- the editor ----
 
-const LABELS = { entry: "Home to show", motion: "Motion" };
+const LABELS = { entry: "Home to show", drawing: "Drawing", motion: "Motion" };
+const DRAWINGS = [{ value: "3d", label: "3D" }, { value: "flat", label: "Flat, for slow screens" }];
 
 /** The settings of every card. The entry is only asked for when there is a choice, or when the chosen one is gone. */
-export function editorSchema(entries, chosen) {
+export function editorSchema(entries, chosen, isHouse = false) {
   const gone = entries.length && chosen && !entries.some((entry) => entry.entry_id === chosen);
   const options = entries.map((entry) => ({ value: entry.entry_id, label: entry.title }));
   return [
     ...(entries.length > 1 || gone ? [{ name: "entry", selector: { select: { mode: "dropdown", options } } }] : []),
+    ...(isHouse ? [{ name: "drawing", selector: { select: { mode: "dropdown", options: DRAWINGS } } }] : []),
     { name: "motion", selector: { boolean: {} } },
   ];
 }
@@ -1616,13 +1620,13 @@ class CardEditor extends HTMLElement {
     if (!this.#hass || !this.#config) return;
     this.#form ??= this.#make();
     this.#form.hass = this.#hass;
-    const entries = this.feed.entries ?? [], { entry, motion } = this.#config;
+    const entries = this.feed.entries ?? [], { entry, motion, type, drawing } = this.#config;
     // New objects make the form draw again, also while someone picks from its list.
-    const filled = JSON.stringify([entries.map((e) => [e.entry_id, e.title]), entry, motion]);
+    const filled = JSON.stringify([entries.map((e) => [e.entry_id, e.title]), entry, motion, drawing]);
     if (filled === this.#filled) return;
     this.#filled = filled;
-    this.#form.schema = editorSchema(entries, entry);
-    this.#form.data = { entry: entry ?? entries[0]?.entry_id, motion: motion !== false && motion !== "off" };
+    this.#form.schema = editorSchema(entries, entry, type === "custom:tnb-home-card");
+    this.#form.data = { entry: entry ?? entries[0]?.entry_id, motion: motion !== false && motion !== "off", drawing: drawing === "flat" ? "flat" : "3d" };
   }
 
   #make() {
@@ -1630,12 +1634,14 @@ class CardEditor extends HTMLElement {
     form.computeLabel = (field) => LABELS[field.name];
     form.addEventListener("value-changed", (event) => {
       event.stopPropagation?.();
-      const { entry, motion } = event.detail.value, config = { ...this.#config };
+      const { entry, motion, drawing } = event.detail.value, config = { ...this.#config };
       delete config.entry;
       delete config.motion;
+      delete config.drawing;
       // What is the same as without a setting is not written down.
       if (entry && entry !== this.feed.entries?.[0]?.entry_id) config.entry = entry;
       if (motion === false) config.motion = false;
+      if (drawing === "flat") config.drawing = drawing;
       this.#config = config;
       fire(this, "config-changed", { config });
     });

@@ -98,7 +98,7 @@ export function layout(width, height, flat) {
     scale = Math.max(width / w, height / h);
     [x, y] = [(width - w * scale) / 2, (height - h * scale) / 2];
   } else if (narrow) {
-    scale = Math.min(width * 1.2 / w, (height - 74) / h);
+    scale = Math.min(width * 1.2 / w, (height - 96) / h);
     [x, y] = [(width - w * scale) / 2, height - h * scale - 10];
   } else {
     scale = Math.min(height * 1.03 / h, width * 0.9 / w);
@@ -233,7 +233,7 @@ export const HOUSE_CSS = `
   .leads circle { fill: currentColor; }
   .tag { position: absolute; left: 0; top: 0; line-height: 1.15; font-size: 14px; font-weight: 500; white-space: nowrap; }
   .tag b { display: block; font-size: clamp(20px, 2.3cqw, 28px); font-weight: 700; }
-  .tag.words b { font-size: 15px; }
+  .tag.plain b { font-size: 15px; }
   .afa {
     position: absolute; left: 0; top: 0; display: flex; align-items: center; gap: 7px; padding: 7px 11px 7px 9px; border-radius: 99px;
     background: #15191d; color: #fff; font-size: 13px; font-weight: 700; line-height: 1; white-space: nowrap;
@@ -312,7 +312,7 @@ export class House {
         const [text, note] = node.children;
         text.textContent = label.text;
         note.textContent = label.note;
-        node.classList.toggle("words", !/\d/.test(label.text));
+        node.classList.toggle("plain", !/\d/.test(label.text));
       }
     }
     const afa = this.#part("afa");
@@ -468,7 +468,11 @@ export class House {
   // ---- places ----
 
   #arrange() {
-    const { clientWidth: width, clientHeight: height } = this.#node, view = this.#view;
+    // On a phone, a label is right below the sentence. The card's picture grows with each more line of it.
+    const { clientWidth: width } = this.#node, line = this.#node.querySelector('[data-t="line"]');
+    const lines = width >= NO_LABELS && width < NARROW ? Math.max(1, Math.round((line?.offsetHeight || 0) / 20)) : 1;
+    this.#node.style.setProperty("--more", `${(lines - 1) * 24}px`);
+    const { clientHeight: height } = this.#node, view = this.#view;
     if (!view || !width || !height) return;
     const size = `${width} ${height}`;
     if (size !== this.#size) {
