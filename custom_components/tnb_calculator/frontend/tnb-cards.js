@@ -264,7 +264,6 @@ const CSS = `
     display: none; position: absolute; inset: calc(-1 * var(--border)); border-radius: var(--radius);
     border: 2px solid; pointer-events: none;
   }
-  .over > .edge { display: block; border-color: #ff2d2d; }
   .near > .edge { display: block; border-color: #f2b84b; }
   button { box-sizing: border-box; min-height: 44px; font: inherit; color: inherit; background: none; border: 1px solid var(--secondary-text-color); cursor: pointer; }
   .pill { align-self: flex-start; padding: 0 16px; border-radius: 22px; font-weight: 600; white-space: nowrap; }
@@ -685,7 +684,7 @@ class AfaCard extends TnbCard {
   static meters = ["import"];
   static size = 8;
   static content = `
-    <div class="tank"><div class="water"><svg class="wave" viewBox="0 0 800 14" preserveAspectRatio="none" aria-hidden="true">
+    <div class="tank"><div class="past"></div><div class="water"><svg class="wave" viewBox="0 0 800 14" preserveAspectRatio="none" aria-hidden="true">
       <path d="M0 7 Q50 -5 100 7 T200 7 T300 7 T400 7 T500 7 T600 7 T700 7 T800 7 V14 H0Z"/></svg></div>
       <div class="mark" data-t="mark"></div><div class="usage"><b data-t="usage"></b><span data-t="since"></span></div></div>
     <div><p class="state" data-t="state"></p><p class="sub" data-t="line"></p></div>`;
@@ -696,30 +695,32 @@ class AfaCard extends TnbCard {
     .fade > .tank { flex: 1 1 250px; min-height: 130px; }
     .tank { position: relative; border-radius: 14px; background: var(--tank); color: #fff; overflow: hidden; --fill: #2f6fd0; }
     .near .tank { --fill: #8f5a08; }
-    .over .tank { --fill: #cc0f1c; }
     .water { position: absolute; inset: auto 0 0; height: var(--level, 0%); background: var(--fill); transition: height .5s ease, background .4s; }
+    /* Above the limit, which cannot be undone, only the part past the mark has another colour. */
+    .past { position: absolute; z-index: 1; inset: auto 0 80%; height: var(--past, 0%); background: #8f5a08; transition: height .5s ease; }
+    .over .wave { fill: #8f5a08; }
     .wave { position: absolute; left: 0; top: -13px; width: 200%; height: 14px; fill: var(--fill); animation: slide 5s linear infinite; }
     /* The limit is at 80% of the height, so going over it still shows. */
-    .mark { position: absolute; inset: auto 0 80%; padding: 0 12px 3px; border-bottom: 2px dashed #fff; font-size: 13px; font-weight: 600; }
-    .usage { position: absolute; inset: auto 0 16px; text-align: center; }
+    .mark { position: absolute; z-index: 2; inset: auto 0 80%; padding: 0 12px 3px; border-bottom: 2px dashed #fff; font-size: 13px; font-weight: 600; }
+    .usage { position: absolute; z-index: 2; inset: auto 0 16px; text-align: center; }
     .usage b { display: block; font-size: 40px; font-weight: 700; line-height: 1.05; }
     .usage span { font-size: 15px; font-weight: 600; }
     .state { font-size: 20px; font-weight: 700; line-height: 1.3; }
     .near .state { color: var(--amber); }
-    .over .state { color: var(--red); }
     @keyframes slide { to { transform: translateX(-50%); } }
   `;
 
   fill({ data }) {
-    const { usage, limit } = data, { title, line, flag } = core.limitText(data);
+    const { limit } = data, { title, line, flag } = core.limitText(data);
     this.write("side", core.limitSpan(data));
     this.write("mark", `Limit ${limit.value}`);
     this.write("usage", core.usageText(data));
     this.write("since", `kWh since ${core.dateText(data.cycle.start)}`);
     this.write("state", title);
     this.write("line", line);
-    const level = limit.value > 0 ? Math.min(100, usage / limit.value * 80) : usage > 0 ? 100 : 0;
-    this.shadowRoot.querySelector(".water").style.setProperty("--level", `${round(level)}%`);
+    const bar = core.limitBar(data);
+    this.shadowRoot.querySelector(".water").style.setProperty("--level", `${round(bar.used + bar.past)}%`);
+    this.shadowRoot.querySelector(".tank").style.setProperty("--past", `${bar.past}%`);
     this.flag("over", data.over);
     this.flag("near", flag === "near");
   }
@@ -746,7 +747,7 @@ class BillCard extends TnbCard {
     .line { --bar: #5b8fe0; }
     .rebate { --bar: #8b96a3; }
     .credit { --bar: #f2b84b; }
-    .extra { --bar: #ff3b30; color: var(--red); }
+    .extra { --bar: #d99a2b; color: var(--amber); }
     .track { height: 6px; margin-top: 3px; border-radius: 3px; background: var(--track); }
     .bar { height: 6px; border-radius: 3px; width: var(--size, 0%); background: var(--bar); transition: width .4s; }
   `;
