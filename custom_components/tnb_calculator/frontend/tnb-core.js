@@ -19,6 +19,8 @@ const DECORATIONS = [
   ["dee", /deepavali|diwali/i],
   ["mer", /national day|malaysia day|merdeka/i],
 ];
+/** Always on the same day. The clock knows them, so they are for homes without holidays in their data too. */
+const FIXED = { "01-01": "ny", "12-25": "xmas" };
 
 const known = (v) => typeof v === "number" && Number.isFinite(v);
 // Up to one decimal. Rounded up, so that a little over or left never reads as 0.
@@ -178,6 +180,10 @@ function why(data, now, timeZone) {
 
 /** The holiday of today, or null. Data of another day does not know it. */
 export const holidayNow = (data, now, timeZone) => (moment(data, now, timeZone).today ? data.holiday : null);
+
+/** What the home is decorated for now, or "". */
+export const decorationNow = (data, now, timeZone) =>
+  decoration(holidayNow(data, now, timeZone)) || (FIXED[local(now, timeZone).date.slice(5)] ?? "");
 
 /** The price of energy now, in RM per kWh, or null. */
 export function rateNow(data, now, timeZone) {

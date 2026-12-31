@@ -32,6 +32,7 @@ A Home Assistant integration to calculate your TNB (Tenaga Nasional Berhad) elec
 
 - **Check with TNB** — A new card shows your meter beside TNB's figures, day by day, and says if they tally. It needs the separate [MyTNB](https://github.com/feiming/homeassistant-MyTNB) integration, which is made by someone else and is optional. Without it, the card stays hidden and you miss nothing else.
 - **The check opens from the house** — With MyTNB, the home card has a button **TNB check**. It opens the whole check in a window, so a small dashboard does not need a card for it.
+- **New Year and Christmas** — Fireworks and confetti on 1 January, and a lit tree at the road on 25 December, in every home. Deepavali has moved from the house to the road and the tree too.
 - **Sync, and Undo** — Did your meter miss some days, or was it connected the wrong way round? Press **Sync** to use TNB's import instead, at the hours in which it was used. Nothing changes until you press it, and **Undo** brings your meter's figures back.
 - **Last month too, with its bill** — The last closed month can be synced until the next one closes. Add the import and export of TNB's bill, and the month gets exactly those figures.
 - **TNB's data has its own colour** — In the **Day** view of the History card, import from TNB is green and import from your meter stays blue.
@@ -136,7 +137,7 @@ The cards come with the integration. You need nothing else from HACS.
 4. Delete what is there and paste all of `tnb_calculator_cards.yaml`, from the `dashboards` folder on GitHub.
 5. Save, then close the editor.
 
-To show live power and weather on the house, go to Configure and open **Dashboard cards**. On a slow screen, edit the home card and set **Drawing** to **Flat**. Peak colours and festive decorations need a Calendarific API key.
+To show live power and weather on the house, go to Configure and open **Dashboard cards**. On a slow screen, edit the home card and set **Drawing** to **Flat**. Peak colours and festive decorations need a Calendarific API key, except those for New Year and Christmas.
 
 ## Optional: Your Own AFA Rate Server
 

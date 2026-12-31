@@ -194,8 +194,21 @@ const torch = (x, y, foot) => `<rect x="${x - 3}" y="${y}" width="6" height="${f
 
 const oilLamp = (x, y) => `<path d="M${x - 10} ${y} H${x + 10} Q${x + 6} ${y + 9} ${x} ${y + 9} Q${x - 6} ${y + 9} ${x - 10} ${y}Z" fill="#b5552b"/>${flame(x, y - 6, 0.8)}`;
 
-const petal = (_, i) => `<g transform="rotate(${i * 30})"><path d="M0 0 Q10 -18 0 -36 Q-10 -18 0 0Z" fill="${
-  ["#ff5f8f", "#ffb52e", "#3fc1c9"][i % 3]}"/><circle cy="-43" r="3.4" fill="#ffffff"/></g>`;
+// Deepavali and Christmas are beside the house, on a tree and at the road: they are not everyone's.
+const bulbs = (places, colours) => places.map(([x, y], i) =>
+  `<g fill="${colours[i % colours.length]}"><circle cx="${x}" cy="${y}" r="8" opacity=".25"/><circle cx="${x}" cy="${y}" r="3"/></g>`).join("");
+
+const fir = `<path d="M1001 400 H1009 V470 H1001Z" fill="#6b4a2f"/><path d="M1005 296 L1026 340 H1016 L1040 382 H1026 L1052 428 H958 L984 382 H970 L994 340 H984Z" fill="#2f7043"/>${
+  bulbs([[996, 326], [1007, 331], [1017, 328], [984, 362], [997, 368], [1011, 370], [1025, 366], [970, 402], [986, 410], [1003, 413], [1020, 411], [1037, 405]], ["#ffc56e", "#ff7a5c", "#59d66b", "#4aa3ff"])}
+<polygon fill="#ffd45a" points="1005,276 1010,289 1024,290 1013,299 1017,312 1005,304 993,312 997,299 986,290 1000,289"/>`;
+
+/** Lights around the trunk of the palm on the right. */
+const palmLights = bulbs(Array.from({ length: 13 }, (_, i) => {
+  const up = i / 12;
+  return [Math.round(1068 + 28 * up ** 1.4 + (i % 2 ? 7 : -7)), Math.round(460 - 180 * up)];
+}), ["#ffb84a", "#ff8a2a"]);
+
+const gift = (x, y, size, colour, band) => `<g transform="translate(${x} ${y - size})"><path d="M0 0 H${size} V${size} H0Z" fill="${colour}"/><path d="M${size * 0.4} 0 H${size * 0.6} V${size} H${size * 0.4}Z M0 ${size * 0.4} H${size} V${size * 0.6} H0Z" fill="${band}"/></g>`;
 
 const stripe = (_, i) => `<rect y="${i * 5}" width="112" height="5" fill="${i % 2 ? "#ffffff" : "#cc1f2f"}"/>`;
 
@@ -206,9 +219,8 @@ const DECORATIONS = `
 ${many(lantern, [592, 350], [626, 350], [684, 350], [718, 350], [344, 256], [506, 256], [592, 256])}${many(orangeTree, 500, 580)}</g>
 <g data-p="raya" hidden>${many(ketupat, 604, 638, 672, 700)}
 ${many(torch, [330, 430, 470], [400, 440, 482], [470, 446, 490], [540, 452, 498], [842, 450, 494], [905, 444, 486])}</g>
-<g data-p="dee" hidden><g transform="translate(636 492) scale(1 0.42)"><circle r="50" fill="#7a2f8f"/><circle r="50" fill="none" stroke="#ffffff" stroke-width="2.5"/>${
-  Array.from({ length: 12 }, petal).join("")}<circle r="8" fill="#fff3c4"/></g>
-${many(oilLamp, [590, 470], [762, 470], [580, 518], [790, 520], [516, 430], [562, 430])}</g>
+<g data-p="dee" hidden>${palmLights}${many(oilLamp, [300, 490], [350, 493], [400, 495], [575, 496], [620, 496], [665, 496], [840, 494], [890, 491], [940, 488])}</g>
+<g data-p="xmas" hidden>${fir}${many(gift, [1000, 470, 24, "#c8202a", "#e0b040"], [1030, 474, 18, "#e0b040", "#c8202a"], [980, 476, 15, "#2f7d4a", "#e0b040"])}</g>
 <g data-p="mer" hidden><rect x="228" y="262" width="5" height="188" rx="2" fill="#e8ecee"/><circle cx="230.5" cy="260" r="5" fill="#ffcf4d"/>
 <g class="flutter" style="transform-origin: 233px 300px"><g transform="translate(233 268)">${Array.from({ length: 14 }, stripe).join("")}
 <rect width="60" height="40" fill="#1d2f7c"/><path d="M30 7 A14 14 0 1 0 30 33 A11.5 11.5 0 1 1 30 7Z" fill="#ffcf2e"/>
@@ -365,5 +377,5 @@ export function paint(root, view) {
   set("light", { fill: light.colour, opacity: light.opacity });
   set("veil", { fill: veil.colour, opacity: veil.opacity });
   fade("windows", view.windows);
-  for (const name of ["raya", "cny", "dee", "mer"]) show(name, view.decoration === name);
+  for (const name of ["raya", "cny", "dee", "mer", "xmas"]) show(name, view.decoration === name);
 }

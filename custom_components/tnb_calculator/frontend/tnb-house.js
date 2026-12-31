@@ -12,8 +12,9 @@ export const BOXES = {
   nosolar: [272, 102, 622, 344],
   raya: [118, 364, 1246, 736],
   cny: [114, 576, 1212, 392],
-  dee: [196, 382, 1170, 690],
+  dee: [114, 300, 1318, 804],
   mer: [162, 364, 528, 500],
+  xmas: [216, 300, 1216, 784],
 };
 /** The cables, and what the labels point at, as shares of the picture's width and height. */
 export const PATHS = {
@@ -198,6 +199,44 @@ export function arrows({ points, ends, length }, back) {
   });
 }
 
+// ---- New Year ----
+
+/** A number from 0 to 1 that belongs to `i` and `seed`, and looks like chance. */
+const chance = (i, seed) => { const v = Math.sin((i + 1) * seed) * 43758.5; return v - Math.floor(v); };
+const PARTY = ["#ffc02e", "#4b9bff", "#ff7442", "#4fd0a5", "#c58bff"]; // No red: that is for what is wrong.
+const LAUNCHERS = 3, ROUND = 4.8, LIFE = 3.6, RISE = 0.24; // Seconds, and the part of its life in which it rises.
+const RAYS = 22, BITS = 54;
+const STILL = 2.4; // The moment that is shown when nothing may move: three fireworks, one of them wide open.
+
+/**
+ * The fireworks in the sky `time` seconds after the start. `x` and `y` are shares of the picture, right of the card's
+ * words. `size` is how far one is open, 0 while it rises, and `light` how bright it is.
+ */
+export function fireworks(time) {
+  const all = [];
+  for (let k = 0; k < LAUNCHERS; k++) {
+    const since = time + ROUND * (1 - k / LAUNCHERS), turn = Math.floor(since / ROUND), age = (since - turn * ROUND) / LIFE;
+    if (age >= 1) continue;
+    const id = turn * LAUNCHERS + k, up = Math.min(1, age / RISE), open = Math.max(0, (age - RISE) / (1 - RISE));
+    all.push({
+      id, colour: PARTY[id % PARTY.length],
+      x: 0.6 + 0.35 * (Math.floor(chance(id, 12.99) * 5) + 0.5) / 5,
+      y: 0.24 + chance(id, 78.23) * 0.2 + 0.4 * (1 - up) ** 2,
+      size: 1 - (1 - open) ** 3, light: open ? (1 - open) ** 0.8 : 0.7,
+    });
+  }
+  return all;
+}
+
+/** The confetti by day: where each piece is, as shares of the picture, and how it is turned. */
+export const confetti = (time) => Array.from({ length: BITS }, (_, i) => {
+  const speed = 0.035 + chance(i, 37.72) * 0.03;
+  return {
+    x: (i + 0.5) / BITS + 0.012 * Math.sin(time * (0.6 + chance(i, 4.13)) + i), y: (chance(i, 78.23) + time * speed) % 1,
+    size: 0.7 + chance(i, 12.99) * 0.6, turn: time * (0.5 + chance(i, 9.17)) + i, colour: PARTY[i % PARTY.length],
+  };
+});
+
 // ---- on the page ----
 
 const NAMES = ["solar", "home", "grid"];
@@ -205,12 +244,12 @@ const layers = (kind, more = "") => LIGHTS.map((light) => `<div class="${kind} $
 
 /** All that is over and in the picture. The words of the card go on top of it. */
 export const HOUSE_MARKUP = `<div class="skies" aria-hidden="true">${layers("sky")}<div class="sky haze" data-h="haze"></div>
-  <div class="clouds" data-h="clouds"><i></i><i></i><i></i><i></i></div></div>
+  <div class="clouds" data-h="clouds"><i></i><i></i><i></i><i></i></div><canvas data-h="sparks" hidden></canvas></div>
   <div class="box" data-h="box" role="img"><div class="ground"></div>${layers("light")}</div>
   <div class="mist" data-h="mist" hidden></div><div class="flash" data-h="flash" hidden></div>
   <div class="flat" data-h="flat" hidden></div>
   <svg class="leads" aria-hidden="true">${NAMES.map((name) => `<g data-lead="${name}" hidden><path/><circle r="3.4"/></g>`).join("")}</svg>
-  <canvas aria-hidden="true"></canvas>
+  <canvas data-h="cables" aria-hidden="true"></canvas>
   ${NAMES.map((name) => `<div class="tag" data-tag="${name}" hidden><b><span></span><small></small></b><span></span></div>`).join("")}
   <div class="credit" data-h="credit" hidden></div>
   <div class="afa" data-h="afa" hidden></div>`;
@@ -220,7 +259,7 @@ export const UNDER_MARKUP = `<p class="sub" data-h="under" hidden></p>`;
 export const HOUSE_CSS = `
   .house { color: #1a1e21; }
   .house.white { color: #fff; }
-  .house > .skies, .house > .flat, .house > canvas, .house > .leads, .house > .mist, .house > .flash { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .house > .skies, .house > .flat, .house canvas, .house > .leads, .house > .mist, .house > .flash { position: absolute; inset: 0; width: 100%; height: 100%; }
   .house > canvas, .house > .leads, .house > .tag, .house > .credit, .house > .afa { pointer-events: none; }
   .sky { position: absolute; inset: 0; opacity: 0; }
   .sky.day { background: linear-gradient(#cbd9e3, #eef0ed 72%); }
@@ -258,6 +297,7 @@ export const HOUSE_CSS = `
   .afa.near { background: #ffc02e; color: #231800; }
   .afa.near::before { background: #231800; }
   .flat-drawing .tag, .flat-drawing .credit { text-shadow: 0 1px 3px rgba(8,24,46,.9), 0 0 14px rgba(8,24,46,.75); }
+  .white.party .tag, .white.party .credit { text-shadow: 0 0 3px #0d1118, 0 0 6px #0d1118, 0 0 12px #0d1118; }
   @keyframes cloud { from { transform: translateX(-9%); } to { transform: translateX(14%); } }
   @keyframes flash { 0%, 91% { opacity: 0; } 92% { opacity: .5; } 94% { opacity: .1; } 95% { opacity: .4; } 98%, 100% { opacity: 0; } }
 `;
@@ -312,6 +352,7 @@ export class House {
   #frame = null;
   #last = 0;
   #rained = 0;
+  #partied = 0;
 
   constructor(root, base, onFlat) {
     this.#node = root.querySelector(".house");
@@ -510,7 +551,7 @@ export class House {
       this.#size = size;
       const place = this.#place = layout(width, height, this.#flat), { style } = this.#part("box");
       for (const [key, value] of [["left", place.box.x], ["top", place.box.y], ["width", place.box.width], ["height", place.box.height]]) style.setProperty(key, `${value}px`);
-      const canvas = this.#node.querySelector("canvas"), ratio = Math.min(globalThis.devicePixelRatio || 1, 2);
+      const canvas = this.#part("cables"), ratio = Math.min(globalThis.devicePixelRatio || 1, 2);
       canvas.width = Math.round(width * ratio);
       canvas.height = Math.round(height * ratio);
       place.ratio = ratio;
@@ -575,8 +616,13 @@ export class House {
     return !this.#flat && ["rain", "storm"].includes((this.#shown?.view ?? this.#view).weather);
   }
 
+  /** New Year. It needs the sky of a picture, or the flat drawing. */
+  #party() {
+    return this.#view.decoration === "ny" && Boolean(this.#flat || this.#shown);
+  }
+
   #moves() {
-    return this.#rain() || ((this.#flat || this.#shown) && Object.values(this.#view.cables).some(Boolean));
+    return this.#rain() || this.#party() || ((this.#flat || this.#shown) && Object.values(this.#view.cables).some(Boolean));
   }
 
   #tick = (now) => {
@@ -588,9 +634,10 @@ export class House {
   };
 
   #draw(seconds) {
-    const canvas = this.#node.querySelector("canvas"), pen = canvas.getContext("2d"), { scale, ratio, box } = this.#place;
+    const canvas = this.#part("cables"), pen = canvas.getContext("2d"), { scale, ratio, box } = this.#place;
     pen.setTransform(1, 0, 0, 1, 0, 0);
     pen.clearRect(0, 0, canvas.width, canvas.height);
+    this.#celebrate(pen, canvas, seconds);
     if (this.#flat || this.#shown) {
       pen.setTransform(scale * ratio, 0, 0, scale * ratio, box.x * ratio, box.y * ratio);
       pen.lineCap = pen.lineJoin = "round";
@@ -651,6 +698,79 @@ export class House {
       pen.globalAlpha = 1;
       pen.lineWidth = width * px;
       pen.stroke();
+    }
+  }
+
+  /** In the sky behind the house, on a canvas of its own. The flat drawing would cover that, so there it is below the cables. */
+  #celebrate(over, full, seconds) {
+    const sparks = this.#part("sparks"), on = this.#party(), behind = on && !this.#flat;
+    // What flies there needs no sharp edges, so a sharp screen gets no more work from it.
+    const ratio = behind ? Math.min(1, this.#place.ratio) : this.#place.ratio, share = ratio / this.#place.ratio;
+    const [width, height] = [Math.round(full.width * share), Math.round(full.height * share)];
+    if (sparks.hidden === behind) sparks.hidden = !behind;
+    // Without New Year it takes no memory.
+    const [wide, high] = behind ? [width, height] : [0, 0];
+    if (sparks.width !== wide || sparks.height !== high) [sparks.width, sparks.height] = [wide, high];
+    this.#node.classList.toggle("party", on);
+    if (!on) return;
+    const pen = behind ? sparks.getContext("2d") : over;
+    if (behind) pen.clearRect(0, 0, width, height);
+    this.#partied = this.#still() ? STILL : this.#partied + seconds;
+    if (darkSky(this.#flat ? this.#view : this.#shown.view)) this.#drawFireworks(pen, width, height, ratio);
+    else this.#drawConfetti(pen, width, height, ratio);
+    pen.globalAlpha = 1;
+  }
+
+  #drawFireworks(pen, width, height, ratio) {
+    const reach = Math.min(width, height) * (this.#flat ? 0.15 : 0.23);
+    pen.lineCap = "round";
+    for (const { id, x, y, size, light, colour } of fireworks(this.#partied)) {
+      const left = x * width, top = y * height * (this.#flat ? 0.6 : 1);
+      const stroke = (ink, alpha, wide) => {
+        pen.strokeStyle = ink;
+        pen.globalAlpha = alpha * light;
+        pen.lineWidth = wide * ratio;
+        pen.stroke();
+      };
+      if (!size) { // It rises.
+        pen.beginPath();
+        pen.moveTo(left, top + reach * 0.22);
+        pen.lineTo(left, top);
+        stroke(colour, 0.9, 1.8);
+        continue;
+      }
+      // Two paths for all rays: the tails, and their bright ends.
+      const rays = Array.from({ length: RAYS }, (_, i) => {
+        const angle = (i + chance(id * RAYS + i, 5.31) * 0.5) * 2 * Math.PI / RAYS, far = reach * size * (i % 2 ? 0.62 : 1) * (0.85 + chance(id * RAYS + i, 7.77) * 0.15);
+        const at = (share) => [left + Math.cos(angle) * far * share, top + Math.sin(angle) * far * share + reach * 0.22 * (size * share) ** 2];
+        return at;
+      });
+      for (const [from, ink, alpha, wide] of [[0.5, colour, 0.9, 2], [0.97, "#fff3d6", 0.8, 2.2]]) {
+        pen.beginPath();
+        for (const at of rays) { pen.moveTo(...at(from)); pen.lineTo(...at(1)); }
+        stroke(ink, alpha, wide);
+      }
+    }
+  }
+
+  #drawConfetti(pen, width, height, ratio) {
+    const bits = confetti(this.#partied);
+    pen.globalAlpha = 0.85;
+    for (const colour of PARTY) {
+      pen.fillStyle = colour;
+      pen.beginPath();
+      for (const { x, y, size, turn, colour: own } of bits) {
+        if (own !== colour) continue;
+        // A small piece of paper that turns over while it falls.
+        const long = 4.4 * size * ratio, thin = 2.8 * size * ratio * Math.cos(turn * 2.3), [c, s] = [Math.cos(turn), Math.sin(turn)];
+        const [left, top] = [x * width, (y * 1.06 - 0.03) * height];
+        [[long, thin], [-long, thin], [-long, -thin], [long, -thin]].forEach(([a, b], i) => {
+          const to = [left + a * c - b * s, top + a * s + b * c];
+          if (i) pen.lineTo(...to); else pen.moveTo(...to);
+        });
+        pen.closePath();
+      }
+      pen.fill();
     }
   }
 

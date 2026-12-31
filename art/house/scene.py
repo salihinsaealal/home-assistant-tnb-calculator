@@ -191,24 +191,25 @@ with group('cny'):
         cyl((x,-2.55,.32),.15,.4,red,.2,bev=.02);cyl((x,-2.55,.5),.205,.05,gold);cyl((x,-2.55,.65),.025,.3,bark);leaves((x,-2.55,.98),(.27,.27,.3),700,leafA,.06)
         for k in range(26):
             a,b=random.random()*6.28,random.uniform(-.9,.9);q=math.sqrt(1-b*b);ball(x+.29*q*math.cos(a),-2.55+.29*q*math.sin(a),.98+.32*b,.036,.036,orange,10)
+# On the tree at the road and along the kerb, not on the house: Deepavali and Christmas are not everyone's.
+TX,TY,TH,TK=6.2,3.3,4.2,.85
+def crown(t):
+    # how far its leaves reach at the height t, as in ketapang()
+    L=((.42,1.2),(.45,1.25),(.62,1.05),(.78,.8),(.92,.5),(1.03,.12))
+    for (t0,r0),(t1,r1) in zip(L,L[1:]):
+        if t<=t1:return (r0+(r1-r0)*(t-t0)/(t1-t0))*TK
+    return L[-1][1]*TK
+def strand(m,turns=7,n=150,r=.034):
+    for i in range(n):
+        t=.43+.59*i/(n-1);a=i/(n-1)*turns*2*math.pi;R=crown(t);ball(TX+R*math.cos(a),TY+R*math.sin(a),TH*t+.1,r,r,m[i%len(m)],8)
+def glow(c,e):
+    for t in(.55,.85):
+        L=bpy.data.lights.new('tr','POINT');L.color=c;L.shadow_soft_size=.5;q=bpy.data.objects.new('tr',L);col.objects.link(q);q.location=(TX-.9,TY-1.0,TH*t);FL.append((L,e))
 with group('dee'):
-    RX,RY,Rz=2.36,-3.55,.04
-    def petals(n,r0,r1,w,c,z,ph=0):
-        m=mat('k'+c,c,.95)
-        for i in range(n):
-            a=2*math.pi*i/n+ph;v=[]
-            for q in range(9):u=q/8;v.append((r0+(r1-r0)*u,w*math.sin(math.pi*u)))
-            pts=v+[(x,-y) for x,y in v[-2:0:-1]];me=bpy.data.meshes.new('k');me.from_pydata([(RX+x*math.cos(a)-y*math.sin(a),RY+x*math.sin(a)+y*math.cos(a),z) for x,y in pts],[],[tuple(range(len(pts)))]);me.update();add(me,m)
-    def disc(R,c,z):cyl((RX,RY,z),R,.004,mat('d'+c,c,.95),seg=64)
-    disc(1.12,'#f3efe6',Rz);disc(1.06,'#7b2a6b',Rz+.004);petals(16,.62,1.03,.1,'#f0a21e',Rz+.008);petals(16,.62,1.0,.055,'#f3efe6',Rz+.011,math.pi/16);disc(.66,'#f3efe6',Rz+.012);disc(.62,'#1f8a83',Rz+.016);petals(8,.12,.6,.13,'#d9306a',Rz+.02);petals(8,.12,.56,.07,'#f6c52e',Rz+.023,math.pi/8);disc(.15,'#f3efe6',Rz+.026);disc(.1,'#e2622a',Rz+.03)
     def diya(x,y,z,k=1):cyl((x,y,z+.035*k),.05*k,.07*k,clay,.1*k,bev=.01);flm(x,y,z+.07*k,.8*k)
-    for i in range(10):a=2*math.pi*i/10+.3;diya(RX+1.32*math.cos(a),RY+1.22*math.sin(a),.035,1.15)
-    for x in(-2.45,-2.2,-.85,-.6):diya(x,-2.4,.12)
-    mg=[mat('mg1','#f08a12',.9),mat('mg2','#f7bd1c',.9)]
-    for i in range(76):
-        x=.14+i*.0572;ball(x,-2.55,2.74-.2*abs(math.sin((x-.14)*math.pi/1.07)),.052,.05,mg[(i//4)%2],10)
-    for i in range(28):
-        for x in(-2.12,-.9):ball(x,-2.13,.35+i*.078,.042,.042,mg[(i//4)%2],10)
+    strand([mat('ds1','#ffb84a',.4,emit='#ffae3a',es=6),mat('ds2','#ff8a2a',.4,emit='#ff7a1a',es=6)]);glow((1,.6,.25),3)
+    for i in range(12):diya(-5.55+i*.98,-4.78,.05,1.25)
+    for i in range(5):diya(6.45,-4.1+i*1.15,.05,1.25)
 with group('mer'):
     X0,Y0=-4.7,-4.35;cyl((X0,Y0,2.5),.045,5,white,.03);ball(X0,Y0,5.04,.07,.07,gold)
     FW,FH,ZT=2.3,1.2,4.9;wave=lambda u:.1*math.sin(u*7.5)*min(1,u*3);ang=math.radians(12)
@@ -231,6 +232,16 @@ with group('mer'):
     for i in range(33):a=b0+(2*math.pi-2*b0)*i/32;inn.append((cu+(dx+rr*math.cos(a))/asp,cv+rr*math.sin(a)))
     me=bpy.data.meshes.new('cr');me.from_pydata([fp(*p,.012) for p in out]+[fp(*p,.012) for p in inn],[],[(i,i+1,34+i,33+i) for i in range(32)]);me.update();add(me,fy)
     poly([(.335+(.27 if k%2==0 else .13)*H*math.cos(math.pi*k/14)/asp,cv+(.27 if k%2==0 else .13)*H*math.sin(math.pi*k/14)) for k in range(28)],.012)
+with group('xmas'):
+    strand([mat('x'+c,c,.4,emit=c,es=5) for c in('#ffc56e','#ff4a3a','#59d66b','#ffc56e','#4aa3ff')]);glow((1,.75,.45),3)
+    xr,xg=mat('xr','#c8202a',.25,.3,coat=1),mat('xgold','#e0b040',.25,.7)
+    for k in range(26):
+        t=random.uniform(.44,.95);R=crown(t)*.97;a=random.uniform(2.6,6.2);ball(TX+R*math.cos(a),TY+R*math.sin(a),TH*t,.075,.075,(xr,xg)[k%2],14)
+    ca,sa=math.cos(math.radians(28)),math.sin(math.radians(28));R=lambda q:.3 if q%2==0 else .125
+    me=bpy.data.meshes.new('st');me.from_pydata([(TX+R(q)*math.sin(math.pi*q/5)*ca,TY+R(q)*math.sin(math.pi*q/5)*sa-.05,TH+.5+R(q)*math.cos(math.pi*q/5)) for q in range(10)]+[(TX+.06*sa,TY-.12,TH+.5),(TX,TY+.03,TH+.5)],[],[(q,(q+1)%10,10) for q in range(10)]+[((q+1)%10,q,11) for q in range(10)]);me.update();add(me,mat('star','#ffd45a',.4,emit='#ffc93a',es=6))
+    for x,y,k,c,d in((6.0,1.95,.36,xr,xg),(6.42,2.0,.28,xg,xr),(6.38,1.55,.24,mat('xgr','#2f7d4a',.4),xg)):
+        box(x-k/2,x+k/2,y-k/2,y+k/2,.03,.03+k,c,.02)
+        for w,h in((.03,k/2+.006),(k/2+.006,.03)):box(x-w,x+w,y-h,y+h,.03,.036+k,d,.004)
 # camera
 cd=bpy.data.cameras.new('c');cam=bpy.data.objects.new('c',cd);col.objects.link(cam);S.camera=cam;T=Vector((.75,-.4,3.0));az,el,d=math.radians(28),math.radians(24),46
 cam.location=T+Vector((math.sin(az)*math.cos(el),-math.cos(az)*math.cos(el),math.sin(el)))*d;cam.rotation_euler=(T-cam.location).to_track_quat('-Z','Y').to_euler();cd.sensor_width=36;cd.lens=36*d/19.2;cd.clip_end=200

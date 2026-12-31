@@ -53,7 +53,7 @@ They only change what the cards show, never your bill.
 - **Day** in the History card shows each day of a billing cycle. Tap a bar for its energy from and to TNB. There is no bill for a single day. After a sync with TNB, import from TNB is green
 - **Month** shows each billing cycle of a year. Tap a bar for its energy and bill, then **Show days** to open it. A month without a kept bill shows its energy only
 - The arrows go back as far as Home Assistant has the energy of your meter, or a bill is kept
-- **Peak colours and festive decorations** need Time of Use, so a Calendarific API key. There are decorations for Hari Raya, Chinese New Year, Deepavali, Merdeka and Malaysia Day
+- **Peak colours and festive decorations** need Time of Use, so a Calendarific API key. There are decorations for Hari Raya, Chinese New Year, Deepavali, Merdeka and Malaysia Day. New Year and Christmas have theirs in every home
 - **The light in the cables** moves with the power: more power, more and faster light. Gold is your solar power, orange is TNB at the peak rate, blue is TNB off-peak, and grey is TNB without Time of Use
 - **NEM credit** beside the TNB pole is what is left after the running bill. In December it also says when it expires
 - **Close to the AFA limit**, the home card says beside the meter how much is left. **Above it**, the card says **AFA applies** with the extra cost, the power you buy glows brighter, and the usage over the limit is amber
@@ -64,6 +64,7 @@ They only change what the cards show, never your bill.
 |---|---|---|
 | **Motion** | `motion: false` | Turns off the animations of this card |
 | **Drawing** | `drawing: flat` | Only for the home card. A flat house instead of the 3D one, for slow screens |
+| **Button for the check with TNB** | `check_button: false` | Only for the home card, and only shown with MyTNB. Hides the button **TNB check** |
 | **Home to show** | `entry: <entry ID>` | Only if you have more than one TNB Calculator. Without it, the first one is shown |
 
 In a sections view, the house needs the full 12 columns of a section, and the other cards at least 9.

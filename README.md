@@ -28,6 +28,7 @@ Supports both Time of Use (ToU) and non-ToU tariffs with accurate monthly billin
 
 - **Check with TNB** — A new card shows your meter beside TNB's figures, day by day, and says if they tally. It needs the separate [MyTNB](https://github.com/feiming/homeassistant-MyTNB) integration, which is made by someone else and is optional. Without it, the card stays hidden and you miss nothing else. [How it works](#check-with-tnb)
 - **The check opens from the house** — With MyTNB, the home card has a button **TNB check**. It opens the whole check in a window, so a small dashboard does not need a card for it.
+- **New Year and Christmas** — Fireworks and confetti on 1 January, and a lit tree at the road on 25 December, in every home. Deepavali has moved from the house to the road and the tree too.
 - **Sync, and Undo** — Did your meter miss some days, or was it connected the wrong way round? Press **Sync** to use TNB's import instead, at the hours in which it was used. Nothing changes until you press it, and **Undo** brings your meter's figures back.
 - **Last month too, with its bill** — The last closed month can be synced until the next one closes. Add the import and export of TNB's bill, and the month gets exactly those figures.
 - **TNB's data has its own colour** — In the **Day** view of the History card, import from TNB is green and import from your meter stays blue.
@@ -713,7 +714,7 @@ It works on a computer and on a phone, and also if you renamed your entities.
 
 None of these changes your bill.
 
-- **Peak colours and festive decorations** need Time of Use, so a Calendarific API key. There are decorations for Hari Raya, Chinese New Year, Deepavali, Merdeka and Malaysia Day
+- **Peak colours and festive decorations** need Time of Use, so a Calendarific API key. There are decorations for Hari Raya, Chinese New Year, Deepavali, Merdeka and Malaysia Day. New Year and Christmas have theirs in every home
 - **Today's rates** is only shown with Time of Use, **Solar** only with an export sensor, and **Check with TNB** only with the MyTNB integration
 - **NEM credit** beside the TNB pole is what is left after the running bill. In December it also says when it expires
 - **The colours of the cables:** gold is your solar power, orange is TNB at the peak rate, blue is TNB off-peak, and grey is TNB without Time of Use
@@ -744,8 +745,8 @@ The card shows itself when MyTNB has data. That can take up to an hour. If MyTNB
 | The card says | Meaning |
 |---|---|
 | **Tallies with TNB** | The difference is not more than 2% or 1 kWh |
-| **Close to TNB** | The difference is not more than 5% or 3 kWh, or your meter missed an hour in which you used little |
 | **Compared days agree with TNB** | The same, but not every day could be compared. The card says which ones |
+| **Close to TNB** | The difference is not more than 5%, or 3 kWh if that is at most a third of TNB's figure, or your meter missed an hour in which you used little |
 | **Differs from TNB** | The difference is larger |
 | **Your meter looks swapped** | TNB's import looks like your meter's export. Check the direction of the clamp |
 | **Waiting for TNB** | TNB has sent nothing for this month yet |
@@ -912,7 +913,7 @@ This integration is open source. Feel free to modify and share.
 
 ## Version History
 
-- v5.2.1: Check with TNB in a window from the house, "Close to TNB"
+- v5.2.1: Check with TNB in a window from the house, "Close to TNB", decorations for New Year and Christmas
 - v5.2.0: Check with TNB, Sync and Undo, TNB's bill for the last month, corrected solar credit, NEM balance used on the next bill, NEM setting
 - v5.1.0: 3D house, power flowing through the cables, more weather, calmer AFA limit
 - v5.0.2: Day and Month in the History card, better layout, cards load on slow phones

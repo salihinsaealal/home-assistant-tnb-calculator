@@ -696,7 +696,7 @@ class HomeCard extends TnbCard {
 
     const place = {
       hour: core.sceneHour(now, states["sun.sun"], zone), weather: core.weatherKind(states[settings.weather]?.state), solar: data.solar,
-      decoration: core.decoration(core.holidayNow(data, now, zone)),
+      decoration: core.decorationNow(data, now, zone),
     };
     this.#scene = scene.sceneView({ ...place, flow });
     this.#paint();

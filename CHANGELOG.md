@@ -2,18 +2,26 @@
 
 All notable changes to TNB Calculator will be documented in this file.
 
-## [5.2.1] - Unreleased
+## [5.2.1] - 2026-12-31
 
 ### Added
 - **The check with TNB from the house.** With the MyTNB integration, the home card has a button **TNB check**
   at its top right. It opens the whole check in a window, with **Sync** and **Undo**. So a small dashboard
   does not need the card **Check with TNB** any more. The card itself stays as it is. To hide the button,
   edit the home card and turn off **Button for the check with TNB**.
+- **New Year on the house.** On 1 January, confetti falls by day, and there are fireworks in the sky from
+  dusk. With reduced motion there is one still picture.
+- **Christmas beside the house.** On 25 December, the tree at the road has lights, baubles and a star, with
+  a few gifts below it. The house itself stays as it is.
+- New Year and Christmas show in every home, also without a Calendarific API key.
 
 ### Changed
-- **"Close to TNB".** When your meter and TNB are at most 5% or 3 kWh apart, the check says so without a
-  warning colour. Before, it said "Differs from TNB". The difference, and hours that your meter missed, are
+- **"Close to TNB".** When your meter and TNB are at most 5% apart, or 3 kWh if that is at most a third of
+  TNB's figure, the check says so without a warning colour. Before, it said "Differs from TNB". The difference, and hours that your meter missed, are
   still in the line below.
+- **Deepavali is beside the house too.** Oil lamps stand along the road, and the tree has warm lights. The
+  kolam and the garlands on the house are gone. Hari Raya, Chinese New Year, Merdeka and Malaysia Day look
+  as before.
 
 ## [5.2.0] - 2026-12-31
 
