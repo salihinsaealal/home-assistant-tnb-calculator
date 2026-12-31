@@ -19,6 +19,9 @@ if TYPE_CHECKING:
 
 TALLY_KWH = 1.0  # TNB and the meter tally within this, or within this share
 TALLY_SHARE = 0.02
+CLOSE_KWH = 3.0  # and are close within this, if it is at most this part of TNB's
+CLOSE_PART = 1 / 3
+CLOSE_SHARE = 0.05  # or within this share
 BILL_KWH = 2.0  # a bill is of these hours if its import is within this, or this share
 BILL_SHARE = 0.02
 BILL_HOURS = 0.9  # the share of a cycle's hours that TNB must have to know that
@@ -180,6 +183,12 @@ def tallies(tnb: float, meter: float) -> bool:
     return abs(tnb - meter) <= allowed + NOISE_KWH
 
 
+def is_close(tnb: float, meter: float) -> bool:
+    """Whether the meter's kWh are near TNB's, though they may not tally."""
+    allowed = max(min(CLOSE_KWH, CLOSE_PART * tnb), CLOSE_SHARE * tnb)
+    return abs(tnb - meter) <= allowed + NOISE_KWH
+
+
 def same_import(billed: float, kwh: float) -> bool:
     """Whether the import on a bill, in whole kWh, can be this import."""
     return abs(billed - kwh) <= max(BILL_KWH, BILL_SHARE * kwh) + NOISE_KWH
@@ -290,7 +299,7 @@ def compare(
     that lacks hours can then have been counted, so it is "unknown", not compared.
 
     Of the compared days, the meter has no hour of those in "nothing", and lacks
-    hours with usage of those in "partly". One such hour is enough for "differs".
+    hours with usage of those in "partly". One such hour is enough not to tally.
     """
     rows: list[dict[str, Any]] = []
     nothing: list[str] = []
@@ -345,6 +354,8 @@ def compare(
     # A gap never tallies, however small it is beside the month.
     elif tallies(tnb_total, meter_total) and not gap:
         verdict = "tallies"
+    elif is_close(tnb_total, meter_total):
+        verdict = "close"
     else:
         verdict = "differs"
     return {

@@ -2,6 +2,19 @@
 
 All notable changes to TNB Calculator will be documented in this file.
 
+## [5.2.1] - Unreleased
+
+### Added
+- **The check with TNB from the house.** With the MyTNB integration, the home card has a button **TNB check**
+  at its top right. It opens the whole check in a window, with **Sync** and **Undo**. So a small dashboard
+  does not need the card **Check with TNB** any more. The card itself stays as it is. To hide the button,
+  edit the home card and turn off **Button for the check with TNB**.
+
+### Changed
+- **"Close to TNB".** When your meter and TNB are at most 5% or 3 kWh apart, the check says so without a
+  warning colour. Before, it said "Differs from TNB". The difference, and hours that your meter missed, are
+  still in the line below.
+
 ## [5.2.0] - 2026-12-31
 
 **New: check your meter against TNB's own figures, and use those instead when your meter is wrong.**

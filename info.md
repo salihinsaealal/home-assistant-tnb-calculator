@@ -26,11 +26,12 @@ A Home Assistant integration to calculate your TNB (Tenaga Nasional Berhad) elec
 - **Check with TNB**: Compares your meter with TNB's own figures, and can use those instead. Optional, and needs the MyTNB integration
 - **Follows TNB's Calculator**: Bills are worked out the way TNB's own online calculator does it, for both ToU and non-ToU
 
-## What's New in v5.2.0
+## What's New in v5.2.1
 
 ### Check your meter against TNB's own figures
 
 - **Check with TNB** — A new card shows your meter beside TNB's figures, day by day, and says if they tally. It needs the separate [MyTNB](https://github.com/feiming/homeassistant-MyTNB) integration, which is made by someone else and is optional. Without it, the card stays hidden and you miss nothing else.
+- **The check opens from the house** — With MyTNB, the home card has a button **TNB check**. It opens the whole check in a window, so a small dashboard does not need a card for it.
 - **Sync, and Undo** — Did your meter miss some days, or was it connected the wrong way round? Press **Sync** to use TNB's import instead, at the hours in which it was used. Nothing changes until you press it, and **Undo** brings your meter's figures back.
 - **Last month too, with its bill** — The last closed month can be synced until the next one closes. Add the import and export of TNB's bill, and the month gets exactly those figures.
 - **TNB's data has its own colour** — In the **Day** view of the History card, import from TNB is green and import from your meter stays blue.

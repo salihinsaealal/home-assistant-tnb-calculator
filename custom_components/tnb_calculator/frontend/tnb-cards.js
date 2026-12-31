@@ -4,7 +4,7 @@
 // Home Assistant shows "Configuration error" for a card that is not defined within 2 seconds. So this file
 // defines them all without waiting for anything, and they show a placeholder until the others are there.
 
-const VERSION = "5.2.0"; // The same in all four files, see Files.
+const VERSION = "5.2.1"; // The same in all four files, see Files.
 const DOCS = "https://github.com/salihinsaealal/home-assistant-tnb-calculator";
 const EDITOR = "tnb-card-editor";
 
@@ -573,9 +573,27 @@ class HomeCard extends TnbCard {
     .stale .box, .stale .flat { filter: saturate(.2); }
     .words { position: absolute; left: var(--side); right: var(--side); top: 10px; font-size: 13px; }
     .flat-drawing .words { text-shadow: 0 1px 3px rgba(8,24,46,.9), 0 0 14px rgba(8,24,46,.75); }
-    .words h2 { font-size: 20px; font-weight: 700; line-height: 1.1; }
+    .words h2 { font-size: 19px; font-weight: 700; line-height: 1.1; }
     .words p { margin-top: 3px; }
-    @container (min-width: 360px) { .words { top: 14px; font-size: 14px; } .words h2 { font-size: 22px; } }
+    /* A long headline goes on below itself, not below the button. */
+    .head { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
+    /* A finger needs 44 px. What shows is lower, and what is below the button does not move. */
+    .check { flex: none; min-width: 44px; margin: -9px -4px -11px 0; padding: 0 4px; border: 0; background: none; color: inherit; text-shadow: none; }
+    .check span {
+      display: block; padding: 7px 8px; border: 1px solid #fff6; border-radius: 99px;
+      background: #15191d; color: #fff; font-size: 12px; font-weight: 700; line-height: 1; white-space: nowrap;
+    }
+    @container (min-width: 450px) { .check span { padding: 7px 11px; font-size: 13px; } }
+    dialog {
+      width: min(560px, calc(100vw - 24px)); max-width: none; max-height: 94vh; max-height: 94dvh; margin: auto; padding: 0; box-sizing: border-box;
+      overflow: auto; overscroll-behavior: contain; border: 0; background: none; color: var(--primary-text-color);
+    }
+    dialog::backdrop { background: #000a; }
+    .shut { position: sticky; z-index: 1; top: 0; display: flex; justify-content: flex-end; padding-bottom: 8px; pointer-events: none; }
+    .shut button { width: 44px; padding: 0; border: 1px solid #fff6; border-radius: 50%; background: #15191d; color: #fff; font-size: 18px; line-height: 1; pointer-events: auto; }
+    @container (min-width: 360px) { .words { top: 14px; font-size: 14px; } }
+    /* "Buying at the peak rate" stays on one line beside the button. */
+    @container (min-width: 380px) { .words h2 { font-size: 22px; } }
     @container (min-width: 700px) {
       .words { top: clamp(14px, 1.7cqw, 20px); font-size: clamp(14px, 1.3cqw, 16px); }
       .words h2 { font-size: clamp(22px, 2.6cqw, 32px); }
@@ -610,29 +628,56 @@ class HomeCard extends TnbCard {
 
   static get markup() {
     return `<div class="all"><div class="house">${house.HOUSE_MARKUP}
-      <div class="words"><h2 data-t="title"></h2><p data-t="line"></p></div></div>
+      <div class="words"><div class="head"><h2 data-t="title"></h2><button type="button" class="check" data-t="check" aria-haspopup="dialog" hidden><span>TNB check</span></button></div><p data-t="line"></p></div></div>
       <div class="about"><p class="who" data-t="who" hidden></p><p class="old" data-t="old" hidden></p><p class="old" data-t="silent" hidden></p>${house.UNDER_MARKUP}</div><dl class="stats"></dl>
       <div class="used"><div class="usage" aria-hidden="true"><i></i><i></i><u></u></div>
-      <div class="row top"><b data-t="limit"></b><span class="sub" data-t="usage"></span></div><p class="sub" data-t="after"></p></div></div>`;
+      <div class="row top"><b data-t="limit"></b><span class="sub" data-t="usage"></span></div><p class="sub" data-t="after"></p></div></div>
+      <dialog aria-label="Check with TNB"><div class="shut"><button type="button" data-t="close" aria-label="Close">✕</button></div></dialog>`;
   }
 
+  #entry = null; // The home that is shown.
+  #check = null; // The check card in the window, only while that is open.
+  #pressed = false; // The last press began in the check, e.g. to select text there.
+  #back = () => this.#shut(); // The page that was put on top for the window is gone.
   #house = null;
   #scene = null; // What the flat drawing shows, also while it is not needed.
 
+  set hass(hass) {
+    super.hass = hass;
+    if (this.#check) this.#check.hass = hass;
+  }
+
+  get hass() {
+    return super.hass;
+  }
+
+  disconnectedCallback() {
+    this.#shut();
+    super.disconnectedCallback();
+  }
+
   torn() {
+    this.#shut();
     this.#house.stop();
     this.#house = this.#scene = null;
   }
 
   built() {
     this.#house = new house.House(this.shadowRoot, HERE.href, (on) => this.#flat(on));
+    const root = this.shadowRoot, dialog = root.querySelector("dialog");
+    root.querySelector('[data-t="check"]').addEventListener("click", () => this.#open());
+    root.querySelector('[data-t="close"]').addEventListener("click", () => this.#shut());
+    dialog.addEventListener("pointerdown", ({ target }) => { this.#pressed = target !== dialog; });
+    dialog.addEventListener("click", ({ target }) => { if (target === dialog && !this.#pressed) this.#shut(); });
+    dialog.addEventListener("close", () => this.#shut()); // Also by the Esc key.
   }
 
   live({ settings }) {
     return [settings.grid_power, settings.solar_power, settings.weather, "sun.sun"];
   }
 
-  fill({ data, settings, states, now, zone }) {
+  fill({ entry, data, settings, states, now, zone }) {
+    this.#entry = entry;
     const flow = core.flow({ data, settings, states }), { over } = data;
     const limit = core.limitText(data), { title, line } = core.headline(data, flow, now, zone), bar = core.limitBar(data);
     // Without Time of Use there is no peak and no off-peak, so no colour of either.
@@ -666,7 +711,37 @@ class HomeCard extends TnbCard {
       dd.children[1].textContent = more;
       dd.setAttribute("class", colour);
     });
+    const check = data.check === true && this.config.check_button !== false;
+    this.shadowRoot.querySelector('[data-t="check"]').hidden = !check;
+    if (!check) this.#shut();
     this.looked();
+  }
+
+  /** Show the check card in a window over the page. It gets a page of its own, for the back button of a phone. */
+  #open() {
+    if (this.#check) return;
+    const { entry, motion } = this.config, dialog = this.shadowRoot.querySelector("dialog"), check = document.createElement("tnb-check-card");
+    // This card may show the first home without naming it.
+    check.setConfig({ type: "custom:tnb-check-card", entry: entry ?? this.#entry, ...(motion !== undefined && { motion }) });
+    check.feed = this.feed;
+    check.hass = this.hass;
+    this.#check = check;
+    this.#pressed = false;
+    dialog.append(check);
+    dialog.showModal();
+    history.pushState({ tnbCheck: true }, "");
+    addEventListener("popstate", this.#back);
+  }
+
+  #shut() {
+    if (!this.#check) return;
+    this.#check.remove();
+    this.#check = null;
+    removeEventListener("popstate", this.#back);
+    this.shadowRoot.querySelector("dialog").close();
+    this.shadowRoot.querySelector('[data-t="check"]').focus();
+    // Not when the window closed because of the back button, or because another page was opened.
+    if (history.state?.tnbCheck) history.back();
   }
 
   /** The words beside the house. Only what is measured or can be calculated, and a hint for the panels. */
@@ -2070,7 +2145,7 @@ class SolarCard extends TnbCard {
 
 // ---- the editor ----
 
-const LABELS = { entry: "Home to show", drawing: "Drawing", motion: "Motion" };
+const LABELS = { entry: "Home to show", drawing: "Drawing", check_button: "Button for the check with TNB", motion: "Motion" };
 const DRAWINGS = [{ value: "3d", label: "3D" }, { value: "flat", label: "Flat, for slow screens" }];
 
 /** The settings of every card. The entry is only asked for when there is a choice, or when the chosen one is gone. */
@@ -2079,7 +2154,7 @@ export function editorSchema(entries, chosen, isHouse = false) {
   const options = entries.map((entry) => ({ value: entry.entry_id, label: entry.title }));
   return [
     ...(entries.length > 1 || gone ? [{ name: "entry", selector: { select: { mode: "dropdown", options } } }] : []),
-    ...(isHouse ? [{ name: "drawing", selector: { select: { mode: "dropdown", options: DRAWINGS } } }] : []),
+    ...(isHouse ? [{ name: "drawing", selector: { select: { mode: "dropdown", options: DRAWINGS } } }, { name: "check_button", selector: { boolean: {} } }] : []),
     { name: "motion", selector: { boolean: {} } },
   ];
 }
@@ -2116,13 +2191,15 @@ class CardEditor extends HTMLElement {
     if (!this.#hass || !this.#config) return;
     this.#form ??= this.#make();
     this.#form.hass = this.#hass;
-    const entries = this.feed.entries ?? [], { entry, motion, type, drawing } = this.#config;
+    const entries = this.feed.entries ?? [], { entry, motion, type, drawing, check_button: button } = this.#config;
     // New objects make the form draw again, also while someone picks from its list.
-    const filled = JSON.stringify([entries.map((e) => [e.entry_id, e.title]), entry, motion, drawing]);
+    const filled = JSON.stringify([entries.map((e) => [e.entry_id, e.title]), entry, motion, drawing, button]);
     if (filled === this.#filled) return;
     this.#filled = filled;
     this.#form.schema = editorSchema(entries, entry, type === "custom:tnb-home-card");
-    this.#form.data = { entry: entry ?? entries[0]?.entry_id, motion: motion !== false && motion !== "off", drawing: drawing === "flat" ? "flat" : "3d" };
+    this.#form.data = {
+      entry: entry ?? entries[0]?.entry_id, motion: motion !== false && motion !== "off", drawing: drawing === "flat" ? "flat" : "3d", check_button: button !== false,
+    };
   }
 
   #make() {
@@ -2130,14 +2207,16 @@ class CardEditor extends HTMLElement {
     form.computeLabel = (field) => LABELS[field.name];
     form.addEventListener("value-changed", (event) => {
       event.stopPropagation?.();
-      const { entry, motion, drawing } = event.detail.value, config = { ...this.#config };
+      const { entry, motion, drawing, check_button: button } = event.detail.value, config = { ...this.#config };
       delete config.entry;
       delete config.motion;
       delete config.drawing;
+      delete config.check_button;
       // What is the same as without a setting is not written down.
       if (entry && entry !== this.feed.entries?.[0]?.entry_id) config.entry = entry;
       if (motion === false) config.motion = false;
       if (drawing === "flat") config.drawing = drawing;
+      if (button === false) config.check_button = false;
       this.#config = config;
       fire(this, "config-changed", { config });
     });

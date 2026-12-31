@@ -20,7 +20,7 @@ Do this in a **new** dashboard. Pasting replaces everything that was in it.
 
 **Did you paste it before 5.0.2?** The cards get better by themselves with the update. Only for the new arrangement, with three columns on a wide screen, you have to paste the file again.
 
-**Did you paste it before 5.2?** Paste it again to get the card **Check with TNB**, or add only that card as below.
+**Did you paste it before 5.2?** Paste it again to get the card **Check with TNB**, or add only that card as below. You can also leave it out and press **TNB check** on the house. To hide that button, edit the home card, or write `check_button: false` in YAML.
 
 **Only want some of the cards?** Edit any dashboard, click **Add card** and search for "TNB".
 
@@ -41,7 +41,7 @@ They only change what the cards show, never your bill.
 
 | Card | What it shows |
 |---|---|
-| `custom:tnb-home-card` | Your home, the power flow, and your usage against the AFA limit |
+| `custom:tnb-home-card` | Your home, the power flow, and your usage against the AFA limit. With the MyTNB integration, the button **TNB check** opens the check in a window |
 | `custom:tnb-afa-card` | Your usage against the AFA limit |
 | `custom:tnb-bill-card` | The bill so far, line by line |
 | `custom:tnb-rates-card` | Today's peak and off-peak hours. Only shown with Time of Use |

@@ -1,7 +1,7 @@
 // Words, numbers and states of the TNB Calculator cards. No browser needed; tested with node --test.
 // Text is plain: whoever puts it in HTML must escape it. Bills are not calculated here.
 
-export const VERSION = "5.2.0"; // Checked by tnb-cards.js.
+export const VERSION = "5.2.1"; // Checked by tnb-cards.js.
 const UNKNOWN = "—";
 const DIP = 50; // In W.
 const WATTS = { W: 1, kW: 1000 };
@@ -769,8 +769,9 @@ export function checkHeadline(cycle, check = {}) {
     if (cycle.days.some((day) => day.tnb !== null)) return say("Not compared yet", false, left, wait);
     return say("Waiting for TNB", false, "TNB has sent nothing for these days yet.", wait || "Its data comes about 2 days late.", left);
   }
-  const named = [...nothing, ...missed], same = verdict === "differs" && sameTotals(cycle);
-  const most = verdict === "differs" && !same ? mostlyOn(cycle) : [];
+  const apart = verdict === "differs" || verdict === "close";
+  const named = [...nothing, ...missed], same = apart && sameTotals(cycle);
+  const most = apart && !same ? mostlyOn(cycle) : [];
   const gaps = [
     nothing.length > 0 && `our meter has nothing for ${daysText(nothing)}.`,
     // Of one day only this is known. On several days it is more than one hour.
@@ -784,6 +785,7 @@ export function checkHeadline(cycle, check = {}) {
     ...gaps, left, wait,
   ];
   if (verdict === "swapped") return say("Your meter looks swapped", true, ...facts);
+  if (verdict === "close") return say("Close to TNB", false, ...facts);
   if (verdict !== "tallies") return say("Differs from TNB", true, ...facts);
   return say(nothing.length || unknown.length ? "Compared days agree with TNB" : "Tallies with TNB", false, ...facts);
 }

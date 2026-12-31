@@ -27,7 +27,7 @@ CONF_GRID_POWER = "grid_power"
 CONF_GRID_POWER_REVERSED = "grid_power_reversed"
 CONF_SOLAR_POWER = "solar_power"
 CONF_WEATHER = "weather"
-CONF_VERSION = "5.2.0"
+CONF_VERSION = "5.2.1"
 
 # Tariff defaults (can be overridden via service)
 DEFAULT_RETAILING_CHARGE = 10.0    # MYR fixed charge for usage above the AFA threshold
