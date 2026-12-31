@@ -4,7 +4,7 @@
 // Home Assistant shows "Configuration error" for a card that is not defined within 2 seconds. So this file
 // defines them all without waiting for anything, and they show a placeholder until the others are there.
 
-const VERSION = "5.1.0"; // The same in all four files, see Files.
+const VERSION = "5.2.0"; // The same in all four files, see Files.
 const DOCS = "https://github.com/salihinsaealal/home-assistant-tnb-calculator";
 const EDITOR = "tnb-card-editor";
 
@@ -550,7 +550,7 @@ const fire = (node, type, detail) => node.dispatchEvent(new CustomEvent(type, { 
 
 // ---- the house ----
 
-const STAT = "<div><dt></dt><dd></dd></div>";
+const STAT = "<div><dt></dt><dd><span></span><small></small></dd></div>";
 
 class HomeCard extends TnbCard {
   static title = "Home energy";
@@ -581,12 +581,13 @@ class HomeCard extends TnbCard {
       .words h2 { font-size: clamp(22px, 2.6cqw, 32px); }
     }
     /* The live power goes on without the meter. Only what it counted is old. */
-    .stale .stats, .stale .used, .silent .stats .count, .uncounted .used, .uncounted .afa { opacity: .7; filter: saturate(.35); }
+    .stale .stats, .stale .used, .stale .credit, .silent .credit, .silent .stats .count, .uncounted .used, .uncounted .afa { opacity: .7; filter: saturate(.35); }
     .about p { padding: 10px var(--side) 0; }
     .stats { flex: 1 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-content: center; padding: 16px var(--side) 12px; }
     .stats div { display: flex; flex-direction: column-reverse; justify-content: flex-end; }
     .stats dt { color: var(--secondary-text-color); }
     .stats dd { font-size: 22px; font-weight: 700; line-height: 1.3; }
+    .stats small { font-size: 14px; white-space: nowrap; }
     /* In pairs, and an odd last one closes them like the total under a sum. */
     @container (max-width: 599px) {
       .stats div:last-child:nth-child(odd) {
@@ -610,7 +611,7 @@ class HomeCard extends TnbCard {
   static get markup() {
     return `<div class="all"><div class="house">${house.HOUSE_MARKUP}
       <div class="words"><h2 data-t="title"></h2><p data-t="line"></p></div></div>
-      <div class="about"><p class="who" data-t="who" hidden></p><p class="old" data-t="old" hidden></p><p class="old" data-t="silent" hidden></p></div><dl class="stats"></dl>
+      <div class="about"><p class="who" data-t="who" hidden></p><p class="old" data-t="old" hidden></p><p class="old" data-t="silent" hidden></p>${house.UNDER_MARKUP}</div><dl class="stats"></dl>
       <div class="used"><div class="usage" aria-hidden="true"><i></i><i></i><u></u></div>
       <div class="row top"><b data-t="limit"></b><span class="sub" data-t="usage"></span></div><p class="sub" data-t="after"></p></div></div>`;
   }
@@ -656,12 +657,13 @@ class HomeCard extends TnbCard {
     this.#paint();
     this.#house.update({
       ...place, title: this.#scene.title, cables: core.cables(flow, { solar: data.solar, peak, over }),
-      labels: this.#labels(data, settings, flow), tag: core.limitTag(data), still: this.motionless, flat: this.config.drawing === "flat",
+      labels: this.#labels(data, settings, flow), credit: core.nemLabel(data), tag: core.limitTag(data), still: this.motionless, flat: this.config.drawing === "flat",
     });
-    this.list(this.shadowRoot.querySelector(".stats"), STAT, this.#stats(data, settings, flow, peak, core.rateNow(data, now, zone)), (node, [name, value, colour]) => {
+    this.list(this.shadowRoot.querySelector(".stats"), STAT, this.#stats(data, settings, flow, peak, core.rateNow(data, now, zone)), (node, [name, value, colour, more = ""]) => {
       const [dt, dd] = node.children;
       dt.textContent = name;
-      dd.textContent = value;
+      dd.children[0].textContent = value;
+      dd.children[1].textContent = more;
       dd.setAttribute("class", colour);
     });
     this.looked();
@@ -672,17 +674,17 @@ class HomeCard extends TnbCard {
     const solar = !settings.solar_power ? "No sensor chosen" : flow.solar === null ? "No reading" : core.powerText(flow.solar);
     return [
       data.solar && { name: "solar", text: solar, note: "Solar" },
-      flow.home !== null && { name: "home", text: core.powerText(flow.home), note: "Home" },
+      flow.home !== null && { name: "home", text: core.powerText(flow.home), more: core.orMore(flow), note: "Home" },
       flow.grid !== null && { name: "grid", text: core.powerText(flow.grid), note: flow.dir === "out" ? "To TNB" : "From TNB" },
     ].filter(Boolean);
   }
 
-  /** The key numbers: name, value, colour. What this home does not measure is left out. */
+  /** The key numbers: name, value, colour, and small words after the value. What this home does not measure is left out. */
   #stats(data, settings, flow, peak, rate) {
     const solar = data.solar && settings.solar_power, grid = settings.grid_power, out = flow.dir === "out";
     return [
       solar && ["Solar", core.powerText(flow.solar), "gold"],
-      solar && grid && ["Home", core.powerText(flow.home), ""],
+      solar && grid && ["Home", core.powerText(flow.home), "", core.orMore(flow)],
       grid && [out ? "To TNB" : "From TNB", core.powerText(flow.grid), out ? "gold" : peak === null ? "" : peak ? "orange" : "blue"],
       ["Energy rate now", rate === null ? "—" : `RM${rate.toFixed(4)}`, peak ? "orange" : ""],
       ["Bill so far", core.totalText(data), "count"],
@@ -853,6 +855,22 @@ class RatesCard extends TnbCard {
 const PATIENCE = 10000; // How long an accepted action may take to show up in the data.
 const missing = (name, what) => `${what} the entity "${name}", which is turned off or removed.`;
 
+const FORM = `
+    .act { display: flex; flex-wrap: wrap; gap: 8px; }
+    /* At 16 px an iPhone does not zoom in on it. */
+    input {
+      box-sizing: border-box; min-height: 44px; flex: 1 1 110px; min-width: 0; max-width: 220px; padding: 0 12px; border-radius: 10px;
+      font: inherit; font-size: 16px; color: inherit; background: none; border: 1px solid var(--secondary-text-color);
+    }
+    input::placeholder { color: var(--secondary-text-color); opacity: .7; }
+    input[aria-invalid="true"] { border-color: var(--red); }
+    input:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+    .told { font-weight: 600; overflow-wrap: anywhere; outline: none; }
+    .told:empty { position: absolute; }
+    .told.bad { color: var(--red); }`;
+/** Why Home Assistant did not run an action. A refusal of our own comes with a word before it. */
+const reasonOf = (error) => error?.message ?? error?.error?.message ?? "no reason given";
+
 class AfaRateCard extends TnbCard {
   static title = "AFA rate";
   static tall = ["260px", "180px"];
@@ -871,19 +889,7 @@ class AfaRateCard extends TnbCard {
   static css = `
     .rate { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
     .rate b { font-size: 34px; font-weight: 700; line-height: 1.1; }
-    form { display: flex; flex-direction: column; gap: 6px; }
-    .act { display: flex; flex-wrap: wrap; gap: 8px; }
-    /* At 16 px an iPhone does not zoom in on it. */
-    input {
-      box-sizing: border-box; min-height: 44px; flex: 1 1 110px; min-width: 0; max-width: 220px; padding: 0 12px; border-radius: 10px;
-      font: inherit; font-size: 16px; color: inherit; background: none; border: 1px solid var(--secondary-text-color);
-    }
-    input::placeholder { color: var(--secondary-text-color); opacity: .7; }
-    input[aria-invalid="true"] { border-color: var(--red); }
-    input:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
-    .told { font-weight: 600; overflow-wrap: anywhere; outline: none; }
-    .told:empty { position: absolute; }
-    .told.bad { color: var(--red); }
+    form { display: flex; flex-direction: column; gap: 6px; }${FORM}
     /* The rate and what to do about it on the left, the form and its answer on the right. */
     @container (min-width: 700px) {
       .pad > .fade { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 32px; align-content: start; }
@@ -984,8 +990,7 @@ class AfaRateCard extends TnbCard {
     } catch (error) {
       if (this.#job !== job) return; // The card shows another home by now.
       this.#job = null;
-      const reason = error?.message ?? error?.error?.message ?? "no reason given";
-      this.#tell(`Home Assistant did not confirm this: ${reason}`, "refused");
+      this.#tell(`Home Assistant did not confirm this: ${reasonOf(error)}`, "refused");
       return;
     }
     if (this.#job !== job) return;
@@ -1038,13 +1043,18 @@ const LOOKED = 10000; // Between two tries when the card is looked at again and 
 /** Energy from Home Assistant's statistics, asked for once for all cards together. */
 export class DailyEnergy {
   #kept = new Map();
+  #stamps = new Map(); // What the days of these entities were last asked with.
 
   /**
    * A promise of the days `from` to `to`: { day, import, export }, or null when it did not work. `day` and later ones
    * were not finished when it was asked. Days that were over by then do not change, and are not asked for again.
    * `pause` is the longest time to leave a failure alone. With an older answer, that one stays, with `failed`.
+   * Another `stamp` than before says that the past was corrected, after a sync with TNB: then all days are asked for again.
    */
-  days(hass, { imports, exports }, { from, to }, zone, pause) {
+  days(hass, { imports, exports, stamp = "" }, { from, to }, zone, pause) {
+    const of = JSON.stringify(["day", imports, exports]).slice(0, -1), known = this.#stamps.get(of) ?? stamp;
+    this.#stamps.set(of, stamp);
+    if (known !== stamp) for (const [key, kept] of this.#kept) if (key.startsWith(of)) kept.past = true;
     const over = (at) => core.dayOf(new Date(at - HOUR), zone) > to; // Kept for good, so with time to spare.
     return this.#get(["day", imports, exports, from, to], over, pause, async () => {
       const day = core.dayOf(new Date(Date.now() - WRITTEN), zone), parts = [];
@@ -1072,12 +1082,12 @@ export class DailyEnergy {
    */
   #get(parts, lasts, pause = HOUR, ask) {
     const key = JSON.stringify(parts), old = this.#kept.get(key), now = Date.now();
-    if (old) {
+    if (old && !old.past) {
       const wait = old.failed ? Math.min(pause, MINUTE * 2 ** (old.tries - 1), HOUR) : HOUR;
       if (now - old.asked < wait || (old.answer && lasts(old.at, old.answer))) return old.promise;
     }
     // `at` is when the answer was asked for, `asked` when anything was, and `tries` counts the failures in a row.
-    const mine = { asked: now, at: old?.at, answer: old?.answer ?? null, tries: old?.tries ?? 0, failed: false };
+    const mine = { asked: now, at: old?.past ? 0 : old?.at, answer: old?.answer ?? null, tries: old?.tries ?? 0, failed: false };
     mine.promise = ask().then((answer) => {
       Object.assign(mine, { at: now, answer, tries: 0 });
       return answer;
@@ -1100,6 +1110,9 @@ export class DailyEnergy {
 }
 
 const DAILY = new DailyEnergy();
+const BAR_COLOURS = `
+    ha-card { --in: #257de0; --out: #c98500; --theirs: #00937c; }
+    ha-card.dark { --in: #338ced; --out: #d28e05; --theirs: #00a888; }`;
 const BILL = `<div class="bill"><div class="row"><dt></dt><dd class="used sub"></dd><dd class="cost"></dd></div>
   <svg class="line own" aria-hidden="true"><rect class="ours" height="8" rx="3"/></svg>
   <div class="row theirs"><dt class="sub">TNB's bill</dt><dd class="cost"></dd></div>
@@ -1119,8 +1132,8 @@ class HistoryCard extends TnbCard {
         <div class="nav"><button type="button" data-t="back">‹</button><p role="status" data-t="shown"></p><button type="button" data-t="on">›</button></div></div>
       <p class="sub why" data-t="why" hidden></p>
       <div class="chart" hidden>
-        <p class="day" data-t="day"></p>
-        <p class="keys"><span><i class="in"></i>From TNB <b data-t="in"></b></span> <span data-t="sent"><i class="out"></i>To TNB <b data-t="out"></b></span></p>
+        <div class="row top"><p class="day" data-t="day"></p><span class="sub" data-t="source"></span></div>
+        <p class="keys"><span><i class="in" data-t="colour"></i>From TNB <b data-t="in"></b></span> <span data-t="sent"><i class="out"></i>To TNB <b data-t="out"></b></span></p>
         <p class="keys" data-t="money"><span data-t="bill"></span> <span data-t="theirs"></span></p>
         <p class="tick sub" data-t="top"></p>
         <div class="plot" role="slider" tabindex="0" aria-valuemin="1">
@@ -1133,9 +1146,7 @@ class HistoryCard extends TnbCard {
         <details><summary data-t="all"></summary><ul></ul></details>
       </div></section></div>`;
   /* Bar colours checked with the dataviz palette checker on both surfaces, also for colour blindness. */
-  static css = `
-    ha-card { --in: #257de0; --out: #c98500; --theirs: #00937c; }
-    ha-card.dark { --in: #338ced; --out: #d28e05; --theirs: #00a888; }
+  static css = `${BAR_COLOURS}
     /* Past bills and months do not change when a meter gives no reading. */
     .silent:not(.stale) .fade { opacity: 1; filter: none; }
     .silent:not(.stale) .chart:not(.past) { opacity: .7; filter: saturate(.35); }
@@ -1166,7 +1177,8 @@ class HistoryCard extends TnbCard {
     .line { display: block; width: 100%; height: 8px; margin-top: 3px; border-radius: 3px; background: var(--track); }
     .theirs { margin-top: 3px; }
     .ours, .in { fill: var(--in); background: var(--in); }
-    .tnb { fill: var(--theirs); }
+    .tnb { fill: var(--theirs); background: var(--theirs); }
+    .both { background: linear-gradient(to top, var(--theirs) 50%, var(--in) 50%); }
     .out { fill: var(--out); background: var(--out); }
     .pick { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
     .views { display: flex; }
@@ -1192,6 +1204,7 @@ class HistoryCard extends TnbCard {
     .open { fill-opacity: .35; stroke-width: 1.5; }
     .in.open { stroke: var(--in); }
     .out.open { stroke: var(--out); }
+    .tnb.open { stroke: var(--theirs); }
     .open-days { align-self: flex-start; margin: 10px 0 4px; }
     details { margin-bottom: -10px; }
     summary { padding: 10px 0; cursor: pointer; }
@@ -1326,13 +1339,13 @@ class HistoryCard extends TnbCard {
       this.#first = null;
     }
     this.#key = key;
-    const days = this.#plan(), range = JSON.stringify(days);
+    const days = this.#plan(), range = JSON.stringify(days), stamp = data.tnb_days || data.correcting ? JSON.stringify([data.tnb_days, data.correcting]) : "";
     if (range !== this.#range) this.#energy = {}; // An answer that is still to come belongs to what was chosen before.
     this.#range = range;
     if (!this.visible || !ids.imports || this.hass.connected === false) return;
     const pause = again || this.#lost ? 0 : this.#away ? LOOKED : undefined;
     this.#ask(this.#since, this.daily.first(this.hass, ids, zone, pause));
-    if (days) this.#ask(this.#energy, this.daily.days(this.hass, ids, days, zone, pause));
+    if (days) this.#ask(this.#energy, this.daily.days(this.hass, { ...ids, stamp }, days, zone, pause));
     this.#lost = this.#away = false;
   }
 
@@ -1439,7 +1452,7 @@ class HistoryCard extends TnbCard {
     // The days before the first one that is shown tell whether there was a gap.
     const last = needed && needed.to < today ? needed.to : today;
     this.#before = needed ? this.#since.answer?.month < needed.from : false;
-    this.#days = answer && needed ? core.dayBars(answer, needed.from, last) : null;
+    this.#days = answer && needed ? core.dayBars(answer, needed.from, last, data.tnb_days) : null;
     if (month) {
       const sent = Boolean(entities.export_energy);
       this.#bars = loading ? [] : this.#shown.map((cycle) => core.cycleNumbers(cycle, data, { bars: this.#days, before: this.#before, sent }));
@@ -1465,14 +1478,16 @@ class HistoryCard extends TnbCard {
     const little = 1.6, size = (kwh) => (kwh > 0 ? Math.max(little, kwh * scale) : 0);
     const sent = (bar) => (bar.export === 0 && bar.import > 0 ? little : size(bar.export));
     const part = (value) => (value ? `${round2(value)}%` : "0");
-    this.list(root.querySelector(".days"), '<g><rect class="in" rx="1.5"/><rect class="out" rx="1.5"/></g>', this.#bars, (node, bar) => {
-      const [up, down] = node.children, high = size(bar.import), open = (side) => (month ? core.isPart(bar, side) : bar.day >= answer.day);
+    this.list(root.querySelector(".days"), '<g><rect class="in" rx="1.5"/><rect class="out" rx="1.5"/><rect class="tnb" rx="1.5"/></g>', this.#bars, (node, bar) => {
+      const [up, down, synced] = node.children, high = size(bar.import), theirs = bar.theirs > 0 ? (core.sourceWords(bar) === "from TNB" ? high : high * bar.theirs / bar.import) : 0, open = (side) => (month ? core.isPart(bar, side) : bar.day >= answer.day);
       const place = { x: `${round2((this.#lead + this.#bars.indexOf(bar) + 0.15) * slot)}%`, width: `${round2(0.7 * slot)}%` };
       const set = (rect, side, more) => {
         for (const [key, value] of Object.entries({ ...place, ...more })) rect.setAttribute(key, value);
         rect.classList.toggle("open", open(side));
       };
-      set(up, "import", { y: part(zero - high), height: part(high) });
+      // One bar in two parts, with TNB's below.
+      set(up, "import", { y: part(zero - high), height: part(high - theirs) });
+      set(synced, "import", { y: part(zero - theirs), height: part(theirs) });
       set(down, "export", { y: part(zero), height: part(out && sent(bar)) });
     });
     const line = root.querySelector(".zero");
@@ -1518,6 +1533,9 @@ class HistoryCard extends TnbCard {
     this.write("day", month ? words.title : core.dayTitle(bar, about));
     this.write("in", words.import);
     this.write("out", words.export);
+    const source = month ? "" : core.sourceText(bar);
+    this.write("source", source);
+    root.querySelector('[data-t="colour"]').setAttribute("class", !source ? "in" : source.includes("partly") ? "both" : "tnb");
     root.querySelector('[data-t="sent"]').hidden = words.export === "";
     root.querySelector('[data-t="money"]').hidden = !month;
     this.write("bill", words.bill ?? "");
@@ -1532,6 +1550,477 @@ class HistoryCard extends TnbCard {
 
 const round2 = (value) => Math.round(value * 100) / 100;
 
+// ---- check with TNB ----
+
+const TYPING = 600; // This long after the last key the card asks what typed figures would do.
+const LOOK = 500; // No Yes or Undo for so long after the buttons changed: it can be the second click of a double click.
+
+class CheckCard extends TnbCard {
+  static title = "Check with TNB";
+  static tall = ["590px", "520px"];
+  static meters = ["import"]; // The export only tells whether a meter looks swapped, and has no number here.
+  static size = 11;
+  static hiddenWords = "This card needs the MyTNB integration. Without it, the card is hidden on the dashboard.";
+  static content = `<p class="sub why" data-t="why" hidden></p>
+    <div class="views" role="group" aria-label="Billing cycle to check" data-t="which" hidden><button type="button" data-t="current">Running</button><button type="button" data-t="last">Last closed</button></div>
+    <div class="result" role="status"><p class="big" data-t="title" hidden></p><p data-t="line" hidden></p><p data-t="using" hidden></p></div>
+    <div class="days" data-t="days" hidden><p class="day" data-t="day"></p>
+      <p class="keys"><span><i class="ours"></i>Your meter <b data-t="meter"></b></span> <span><i class="tnb"></i>TNB <b data-t="tnb"></b></span></p>
+      <p class="sub" data-t="note" hidden></p>
+      <div class="plot" role="slider" tabindex="0" aria-label="Your meter and TNB, each day" aria-valuemin="1"></div>
+      <div class="row sub"><span data-t="first"></span><span data-t="until"></span></div></div>
+    <div data-t="bill" hidden><table><thead><tr><th scope="col">From the bill, kWh</th><th scope="col">Yours</th><th scope="col">TNB</th></tr></thead><tbody></tbody></table>
+      <p class="sub" data-t="unused" hidden></p></div>
+    <div class="box" data-t="sync" hidden>
+      <div><div class="row"><span data-t="what"></span><b data-t="import"></b></div>
+        <div class="strip" aria-hidden="true"><i class="tnb"></i><i class="ours"></i></div><p class="sub" data-t="sources"></p></div>
+      <form novalidate data-t="confirm" hidden><p data-t="changes" role="status" tabindex="-1"></p>
+        <div data-t="fields" hidden><p class="sub" data-t="hint"></p><div class="act">
+          <label>Import, kWh<input data-t="billed_import" type="text" inputmode="decimal" autocomplete="off" enterkeyhint="done"/></label>
+          <label data-t="export-field">Export, kWh<input data-t="billed_export" type="text" inputmode="decimal" autocomplete="off" enterkeyhint="done"/></label></div></div>
+        <p class="new" role="status" data-t="newer"></p>
+        <div class="act"><button type="submit" class="pill go" data-t="yes">Yes, sync</button><button type="button" class="pill" data-t="no">Cancel</button>
+          <button type="button" class="pill" data-t="other">Type other figures</button></div></form>
+      <div class="act" data-t="acts"><button type="button" class="pill" data-t="ask"></button><button type="button" class="pill" data-t="undo">Undo</button></div>
+      <p class="sub state" role="status" tabindex="-1" data-t="state"></p>
+      <p class="told" role="status" tabindex="-1" data-t="told"></p></div>`;
+  static css = `${BAR_COLOURS}
+    /* A closed cycle does not change when the meter gives no reading. */
+    .silent.past:not(.stale) .fade { opacity: 1; filter: none; }
+    .views { display: flex; }
+    .views button { padding: 0 14px; border-radius: 22px 0 0 22px; }
+    .views button + button { border-radius: 0 22px 22px 0; border-left: none; }
+    .views [aria-pressed="true"] { background: var(--track); font-weight: 600; }
+    .loading { min-height: 260px; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 6px 0; text-align: right; font-weight: 400; border-top: 1px solid var(--track); }
+    thead th { border: 0; color: var(--secondary-text-color); }
+    th:first-child { text-align: left; }
+    td:last-child { font-weight: 600; }
+    .box { border: 1px solid var(--track); border-radius: 10px; padding: 12px; display: grid; gap: 10px; }
+    .box b { white-space: nowrap; }
+    .strip { display: flex; height: 14px; margin: 6px 0; border-radius: 4px; overflow: hidden; background: var(--track); }
+    .strip i { width: var(--part, 0%); }
+    form { display: grid; gap: 10px; }
+    label { flex: 1 1 110px; max-width: 220px; display: grid; gap: 4px; }
+    label input { max-width: none; width: 100%; }
+    .go { color: var(--ha-card-background, var(--card-background-color, #fff)); background: var(--primary-text-color); }
+    .new { font-weight: 600; color: var(--amber); }
+    .new:empty, .state:empty { position: absolute; }
+    .state, [data-t="changes"] { outline: none; }${FORM}
+    .big { font-size: 34px; font-size: min(34px, 9cqw); font-weight: 700; line-height: 1.1; margin-bottom: 4px; }
+    .warn { color: var(--amber); }
+    .day { font-size: 16px; font-weight: 600; }
+    .keys { display: flex; flex-wrap: wrap; gap: 0 16px; }
+    .keys i { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 2px; }
+    .ours { background: var(--in); }
+    .tnb { background: var(--theirs); }
+    .unsent { background: repeating-linear-gradient(135deg, var(--track) 0 3px, transparent 3px 6px); opacity: .8; }
+    .plot { display: flex; height: 130px; margin-top: 8px; border-bottom: 1px solid var(--secondary-text-color); cursor: pointer; touch-action: pan-y; }
+    .plot:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+    .pair {
+      flex: 1 1 0; min-width: 0; display: flex; align-items: flex-end; justify-content: center; gap: 1px;
+      padding: 0 min(3px, .3cqw); border-radius: 3px 3px 0 0;
+    }
+    .chosen:not(:only-child) { background: var(--track); }
+    .pair i { flex: 1 1 0; min-width: 0; max-width: 40px; height: var(--high, 0%); border-radius: 2px 2px 0 0; }
+    .left-out .ours, .left-out .tnb { opacity: .35; }
+    /* The stripes have the colour of the picked day's background. */
+    .chosen:not(:only-child) .unsent { background: repeating-linear-gradient(135deg, var(--ha-card-background, var(--card-background-color, #fff)) 0 3px, transparent 3px 6px); }
+  `;
+
+  #ctx = null;
+  #asked = ""; // The home and the update that the last question was for.
+  #check; // The answer: undefined until it is there, null when there is none.
+  #failed = false;
+  #entry = null; // The home that all of this belongs to.
+  // What is chosen: "current" or "last", and a day. Null is what checkFirst() says, and the last day that TNB has.
+  #which = null;
+  #day = null;
+  #ticket = 0; // Of the last question.
+  // The open confirmation: { which, cycle, answer, fields, newer }. `cycle` and `answer` are what it shows, as they were
+  // when they were last looked at. `fields`: the bill can be typed. `newer`: TNB has other figures by now.
+  #asking = null;
+  #typed = { import: "", export: "" };
+  #answer = null; // What typed figures would do: { key, preview }.
+  #pause = null;
+  #job = null; // The action: { name, done }. Until its result is on the card no other one starts.
+  #told = { words: "", bad: false };
+  #changed = 0; // When the buttons did, by a click or by the end of an action.
+
+  shows(data) {
+    return data.check === true;
+  }
+
+  built() {
+    for (const side of ["import", "export"]) {
+      const input = this.#node(`billed_${side}`);
+      // Only a reload of the integration puts new markup in place. An ordinary update never touches the fields.
+      input.value = this.#typed[side];
+      input.addEventListener("input", () => {
+        this.#typed[side] = input.value;
+        this.#told = { words: "", bad: false };
+        this.#sync();
+        clearTimeout(this.#pause);
+        this.#pause = setTimeout(() => this.looked(), TYPING);
+      });
+    }
+    this.#node("ask").addEventListener("click", () => this.#open());
+    this.#node("undo").addEventListener("click", (event) => { if (!(event.detail > 1)) this.#undo(); });
+    // The first click may have been on what was in this place before. The keyboard has no `detail`.
+    this.#node("yes").addEventListener("click", (event) => { if (event.detail > 1) event.preventDefault(); });
+    this.#node("no").addEventListener("click", () => this.#cancel());
+    this.#node("other").addEventListener("click", () => {
+      if (this.#job) return;
+      this.#asking.fields = true;
+      this.#changed = Date.now();
+      this.#sync();
+      this.#node("billed_import").focus();
+    });
+    // Also the Enter key.
+    this.#node("confirm").addEventListener("submit", (event) => {
+      event.preventDefault();
+      this.#confirm();
+    });
+    const plot = this.shadowRoot.querySelector(".plot");
+    const point = ({ clientX }) => {
+      const { left, width } = plot.getBoundingClientRect();
+      if (width) this.#pick(Math.floor((clientX - left) / width * this.#cycle.days.length));
+    };
+    // A tap anywhere picks the day at that place, however thin its bars are.
+    plot.addEventListener("pointerdown", point);
+    plot.addEventListener("pointermove", point);
+    plot.addEventListener("keydown", (event) => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return; // The browser's, e.g. to go back.
+      const at = this.#index();
+      const to = {
+        ArrowLeft: at - 1, ArrowDown: at - 1, ArrowRight: at + 1, ArrowUp: at + 1, PageDown: at - 7, PageUp: at + 7, Home: 0, End: Infinity,
+      }[event.key];
+      if (to === undefined) return;
+      event.preventDefault();
+      this.#pick(to);
+    });
+    for (const which of ["current", "last"]) {
+      this.shadowRoot.querySelector(`[data-t="${which}"]`).addEventListener("click", () => {
+        if (this.#job) return;
+        if (which !== this.#shown) this.#close();
+        this.#which = which;
+        this.#day = null;
+        this.#draw();
+      });
+    }
+  }
+
+  fill(ctx) {
+    if (this.#entry !== null && ctx.entry !== this.#entry) {
+      this.#check = undefined;
+      this.#failed = false;
+      this.#ticket++; // An answer that is still to come is about the other home.
+      this.#which = this.#day = this.#job = null;
+      this.#close();
+    }
+    this.#entry = ctx.entry;
+    this.#ctx = ctx;
+    this.looked();
+    this.#draw();
+  }
+
+  /** Ask once for each update, and only for someone who can see it. After a lost connection, once more. */
+  looked() {
+    if (this.hass.connected === false) this.#asked = "";
+    if (!this.#ctx || !this.visible || this.hass.connected === false) return;
+    const { entry, data } = this.#ctx, asked = JSON.stringify([entry, data.updated, this.#bill]);
+    if (asked === this.#asked) return;
+    this.#asked = asked;
+    this.#ask();
+  }
+
+  #ask() {
+    const ticket = ++this.#ticket, bill = this.#bill;
+    this.hass.callWS({ type: "tnb_calculator/check", entry_id: this.#entry, ...bill }).catch(() => null).then((check) => {
+      if (ticket !== this.#ticket) return; // A newer question is under way.
+      this.#failed = check === null;
+      if (check || !this.#check) this.#check = check;
+      if (bill) this.#answer = { key: JSON.stringify(bill), preview: check?.typed ?? null };
+      this.#follow();
+      this.#draw();
+    });
+  }
+
+  get #shown() {
+    const { cycles } = this.#check;
+    return cycles[this.#which] ? this.#which : core.checkFirst(this.#check);
+  }
+
+  get #cycle() {
+    return this.#check.cycles[this.#shown];
+  }
+
+  #index() {
+    const { days } = this.#cycle, at = days.findIndex((day) => day.day === this.#day);
+    if (at >= 0) return at;
+    const last = days.map((day) => day.tnb !== null).lastIndexOf(true);
+    return last < 0 ? days.length - 1 : last;
+  }
+
+  #pick(index) {
+    const { days } = this.#cycle, day = days[Math.min(days.length - 1, Math.max(0, index))];
+    if (day.day === days[this.#index()].day) return;
+    this.#day = day.day;
+    this.#read();
+  }
+
+  #draw() {
+    const root = this.shadowRoot, chart = root.querySelector(".days");
+    if (!chart) return; // In a reload. fill() draws it later.
+    const check = this.#check, loading = check === undefined;
+    this.write("why", loading ? "Loading the comparison…" : !this.#failed ? "" : `${check ? "A newer" : "The"} comparison is not available right now.`);
+    root.querySelector(".why").classList.toggle("loading", loading);
+    const cycle = check ? this.#cycle : null, days = cycle && !check.choose ? cycle.days : [];
+    root.querySelector(".views").hidden = !check || check.choose !== null || !check.cycles.last;
+    chart.hidden = !days.length;
+    this.flag("past", check && this.#shown === "last");
+    const { title, line, warn } = cycle ? core.checkHeadline(cycle, check) : { title: "", line: "", warn: false };
+    this.write("side", cycle && !check.choose ? core.checkSpan(cycle) : "");
+    this.write("title", title);
+    this.write("line", line);
+    this.write("using", cycle && !check.choose ? core.usesText(cycle) : "");
+    root.querySelector(".big").classList.toggle("warn", warn);
+    this.#sync();
+    if (!days.length) return;
+
+    for (const which of ["current", "last"]) root.querySelector(`[data-t="${which}"]`).setAttribute("aria-pressed", which === this.#shown);
+    // A little air above the highest bar. Without any usage all bars are 0.
+    const top = Math.max(...days.flatMap((day) => [day.meter, day.tnb])) * 1.08 || 1;
+    // Even a little is drawn.
+    const high = (kwh) => `${kwh > 0 ? Math.max(1, round(kwh / top * 100)) : 0}%`;
+    this.list(root.querySelector(".plot"), '<div class="pair"><i class="ours"></i><i></i></div>', days, (node, day) => {
+      const [ours, theirs] = node.children;
+      ours.style.setProperty("--high", high(day.meter));
+      theirs.style.setProperty("--high", day.tnb === null ? "100%" : high(day.tnb));
+      theirs.setAttribute("class", day.tnb === null ? "unsent" : "tnb");
+      node.classList.toggle("left-out", cycle.unknown.includes(day.day));
+    });
+    this.write("first", core.dateText(days[0].day));
+    this.write("until", days.length > 1 ? core.dateText(days.at(-1).day) : "");
+    root.querySelector(".plot").setAttribute("aria-valuemax", days.length);
+    this.#read();
+  }
+
+  /** The picked day in numbers over the bars, and for screen readers. */
+  #read() {
+    const root = this.shadowRoot, cycle = this.#cycle, index = this.#index(), day = cycle.days[index], { now, zone } = this.#ctx;
+    const words = core.checkDay(day, { cycle, until: this.#check.until, today: core.dayOf(now, zone) });
+    this.write("day", words.title);
+    this.write("meter", words.meter);
+    this.write("tnb", words.tnb);
+    this.write("note", words.note);
+    root.querySelector(".keys").children[1].children[0].setAttribute("class", day.tnb === null ? "unsent" : "tnb");
+    root.querySelectorAll(".pair").forEach((node, i) => node.classList.toggle("chosen", i === index));
+    const plot = root.querySelector(".plot");
+    plot.setAttribute("aria-valuenow", index + 1);
+    plot.setAttribute("aria-valuetext", words.text);
+  }
+
+  // ---- the sync ----
+
+  #node(name) {
+    return this.shadowRoot.querySelector(`[data-t="${name}"]`);
+  }
+
+  /** What is typed of the bill, as the action takes it. Null when there is nothing that can be sent. */
+  get #bill() {
+    if (!this.#asking?.fields) return null;
+    const read = core.readBill(this.#typed, this.#ctx.data.export);
+    return read.import === undefined ? null : { billed_import: read.import, ...(read.export !== undefined && { billed_export: read.export }) };
+  }
+
+  #open() {
+    if (this.#job) return;
+    const which = this.#shown, cycle = this.#cycle;
+    this.#which = which; // It must not go to the other cycle by itself now.
+    // Without anything new only the figures of the bill can change something.
+    this.#asking = { which, cycle, answer: null, fields: which === "last" && (cycle.ask_bill || !cycle.is_new), newer: false };
+    this.#told = { words: "", bad: false };
+    this.#changed = Date.now();
+    this.#sync();
+    this.#node("changes").focus();
+  }
+
+  /** Forget the confirmation and all that belongs to it. */
+  #close(words = "") {
+    clearTimeout(this.#pause);
+    this.#asking = this.#answer = null;
+    this.#asked = ""; // The same figures can be typed again.
+    this.#changed = Date.now();
+    this.#typed = { import: "", export: "" };
+    this.#told = { words, bad: false };
+    for (const side of ["import", "export"]) {
+      const input = this.#node(`billed_${side}`);
+      if (input) input.value = "";
+    }
+  }
+
+  #cancel() {
+    if (this.#job) return;
+    this.#close();
+    this.#sync();
+    this.#node("ask").focus();
+  }
+
+  /** After each answer: the end of an action, and what a refresh does to an open confirmation. */
+  #follow() {
+    if (this.#job?.done) {
+      const { name, refused } = this.#job;
+      this.#job = null;
+      if (!refused) this.#close(name === "undo_sync" ? "Undone. Your meter's figures are back." : "");
+    }
+    if (!this.#asking || !this.#check || this.#job) return;
+    const { which, cycle: seen } = this.#asking, cycle = this.#check.cycles[which];
+    if (this.#check.choose || cycle?.start !== seen.start) {
+      this.#close("A new month has begun, so nothing was synced.");
+      return;
+    }
+    // What the meter counts on is shown at once. TNB's own figures have to be looked at before they can be confirmed.
+    // With typed figures those are the hours, and the NEM balance that MyTNB has with them.
+    const was = this.#asking.answer, is = this.#answer, typed = was?.preview && is?.preview && was.key === is.key;
+    if (cycle.mark === seen.mark && !(typed && was.preview.mark !== is.preview.mark)) this.#look();
+    else this.#asking.newer = true;
+  }
+
+  /** Show the newest figures in the confirmation. */
+  #look() {
+    Object.assign(this.#asking, { cycle: this.#check.cycles[this.#asking.which], answer: this.#answer, newer: false });
+  }
+
+  #confirm() {
+    const { which, cycle, newer } = this.#asking ?? {}, { problem } = core.readBill(this.#typed, this.#ctx.data.export), bill = this.#bill;
+    if (!which || this.#job || this.#early) return;
+    if (newer) {
+      this.#look();
+      this.#told = { words: "", bad: false };
+      this.#changed = Date.now();
+      this.#sync();
+    } else if (this.#asking.fields && (problem || (!bill && !cycle.is_new))) {
+      this.#told = { words: problem ?? "Type the import and the export of the bill first.", bad: true };
+      this.#sync();
+    } else if (this.#ready) this.#run("sync_with_tnb", { cycle: which, entry_id: this.#entry, ...bill, mark: (bill ? this.#preview.preview : cycle).mark });
+  }
+
+  /** Whether the buttons are too new for a click that was meant for them. Also right when the clock is set back. */
+  get #early() {
+    return Math.abs(Date.now() - this.#changed) < LOOK;
+  }
+
+  #undo() {
+    if (!this.#job && !this.#early && this.#cycle.can_undo) this.#run("undo_sync", { cycle: this.#shown, entry_id: this.#entry });
+  }
+
+  /** What the typed figures would do, once that is known for just these. */
+  get #preview() {
+    const answer = this.#asking?.answer;
+    return answer && answer.key === JSON.stringify(this.#bill) ? answer : null;
+  }
+
+  /** Whether the confirmation shows what Yes would do. */
+  get #ready() {
+    const { cycle, newer } = this.#asking;
+    return !newer && (this.#bill ? this.#preview?.preview?.can_sync === true : cycle.can_sync && cycle.is_new);
+  }
+
+  async #run(name, data) {
+    const job = this.#job = { name, done: false, refused: false };
+    this.#told = { words: "", bad: false };
+    this.#sync();
+    try {
+      // Without Home Assistant's own message at the bottom of the page: the card says it.
+      await this.hass.callService("tnb_calculator", name, data, undefined, false);
+    } catch (error) {
+      if (this.#job !== job) return; // The card shows another home by now.
+      const reason = reasonOf(error), own = /^Validation error: (.*?)\.?$/s.exec(reason); // Home Assistant cuts the full stop.
+      job.refused = true;
+      this.#told = { words: own ? `${own[1]}.` : `Home Assistant did not confirm this: ${reason}`, bad: true };
+    }
+    if (this.#job !== job) return;
+    job.done = true;
+    // The result, or what has changed when it was refused. The last answer can be from before it.
+    this.#ask();
+  }
+
+  /** Everything from the bill down. */
+  #sync() {
+    const root = this.shadowRoot, box = this.#node("sync");
+    if (!box) return; // In a reload. fill() draws it later.
+    const { data } = this.#ctx, check = this.#check, cycle = check && !check.choose ? this.#cycle : null, focused = root.activeElement;
+    const table = cycle ? core.billTable(cycle, Boolean(data.nem)) : { rows: [], note: "" };
+    this.#node("bill").hidden = !table.rows.length;
+    this.list(root.querySelector("tbody"), '<tr><th scope="row"></th><td></td><td></td></tr>', table.rows, (row, words) => {
+      [...row.children].forEach((node, i) => { node.textContent = words[i]; });
+    });
+    this.write("unused", table.note);
+    // While TNB has sent nothing, the words above say all there is.
+    box.hidden = !cycle || !(cycle.days.some((day) => day.tnb !== null) || cycle.synced_at || cycle.correcting || cycle.totals.until);
+    if (box.hidden) return;
+
+    const { updated } = data, which = this.#shown, { totals } = cycle, asking = this.#asking, busy = this.#job !== null, name = core.checkName(cycle);
+    this.write("what", `Import, ${name}${which === "current" ? " so far" : ""}`);
+    this.write("import", core.kwhExactly(totals.import));
+    this.write("sources", core.sourcesText(totals));
+    const part = totals.tnb && totals.import ? Math.min(100, round(totals.tnb / totals.import * 100)) : 0, [theirs, ours] = root.querySelector(".strip").children;
+    theirs.style.setProperty("--part", `${part}%`);
+    ours.style.setProperty("--part", `${totals.import && totals.tnb !== null ? round(100 - part) : 0}%`);
+
+    this.#node("confirm").hidden = !asking;
+    if (asking) this.#consequences(asking, name);
+    const say = (key, words) => { if (this.#node(key).textContent !== words) this.#node(key).textContent = words; };
+    say("newer", asking?.newer && !this.#told.words ? "TNB's figures have changed since you opened this." : "");
+    say("yes", asking?.newer ? "Show the new figures" : "Yes, sync");
+    say("ask", cycle.is_new ? `Sync ${which === "current" ? "with TNB" : name}` : totals.bill ? "Type other figures" : "Add the bill's figures");
+    // Of the last month the figures of the bill can still be added or put right.
+    this.#node("ask").hidden = !cycle.can_sync || !(cycle.is_new || which === "last");
+    this.#node("undo").hidden = !cycle.synced_at || !(cycle.can_undo || cycle.correcting);
+    this.#node("acts").hidden = Boolean(asking) || (this.#node("ask").hidden && this.#node("undo").hidden);
+    // Not `disabled`, which would take the focus away.
+    for (const button of root.querySelectorAll(".pill")) button.setAttribute("aria-disabled", busy);
+    if (asking && !asking.newer && !(this.#ready || this.#incomplete)) this.#node("yes").setAttribute("aria-disabled", true);
+    if (!cycle.can_undo) this.#node("undo").setAttribute("aria-disabled", true);
+    say("state", busy ? (this.#job.name === "undo_sync" ? "Undoing…" : "Syncing…") : asking ? "" : core.syncState(cycle, which, updated));
+    // Never hidden: screen readers only read out changes in what was there before.
+    say("told", this.#told.words);
+    this.#node("told").classList.toggle("bad", this.#told.bad);
+    // The focus must not get lost with a button that has gone.
+    const lost = focused && ["ask", "undo"].some((key) => this.#node(key) === focused && (asking || focused.hidden));
+    const closed = focused && !asking && ["yes", "no", "other", "changes", "billed_import", "billed_export"].some((key) => this.#node(key) === focused);
+    if (lost || closed) this.#node(this.#told.words ? "told" : asking ? "changes" : "state").focus();
+  }
+
+  /** Whether Yes only says what is still to be typed. */
+  get #incomplete() {
+    const { fields, cycle } = this.#asking;
+    return fields && !this.#bill && (!cycle.is_new || Boolean(core.readBill(this.#typed, this.#ctx.data.export).problem));
+  }
+
+  /** What Yes would do, in words, and the fields for the bill. */
+  #consequences({ which, cycle, fields }, name) {
+    const { export: exports } = this.#ctx.data, bill = this.#bill, answer = this.#preview;
+    const text = (typed) => core.syncText(cycle, which, { exports, typed });
+    const both = exports ? "both the import and the export" : "the import";
+    this.write("changes", this.#incomplete ? `Type ${both} of the bill to see what changes.`
+      : !bill ? (cycle.can_sync ? text(null) : cycle.why)
+      : !answer ? "Working out what changes…"
+      : !answer.preview ? "What changes is not known right now. It is asked for again with the next update."
+      : !answer.preview.can_sync ? answer.preview.why
+      : text({ import: bill.billed_import, export: bill.billed_export, answer: answer.preview }));
+    const why = cycle.bill && !cycle.bill.fits ? cycle.bill.why : cycle.bill ? "" : "MyTNB does not have the import and export of the bill.";
+    this.#node("fields").hidden = !fields;
+    const without = cycle.bill?.fits ? "Leave them empty to use the figures that are known." : "Leave them empty to sync by the hour.";
+    this.write("hint", [why, `You can type them from the bill of ${name}, peak and off-peak together.`, cycle.is_new && without].filter(Boolean).join(" "));
+    this.#node("export-field").hidden = !exports;
+    this.#node("other").hidden = which !== "last" || fields;
+    for (const side of ["import", "export"]) this.#node(`billed_${side}`).setAttribute("aria-invalid", this.#told.bad && fields && this.#incomplete);
+  }
+}
+
 // ---- solar ----
 
 class SolarCard extends TnbCard {
@@ -1543,10 +2032,12 @@ class SolarCard extends TnbCard {
   static content = `<p class="sent"><b data-t="sent"></b> <span data-t="since"></span></p>
     <dl class="facts"><div class="row"><dt>Credit on this bill</dt><dd data-t="credit"></dd></div>
       <div class="row"><dt>NEM balance</dt><dd data-t="balance"></dd></div></dl>
-    <p class="sub">The NEM balance is the credit left over after your past bills and this one.</p>`;
+    <p class="none" data-t="none"></p>
+    <p class="sub explains">The NEM balance is the credit left over after your past bills and this one. <span data-t="expires"></span></p>`;
   static css = `
     .sent b { display: block; font-size: 34px; font-weight: 700; line-height: 1.1; color: var(--gold); }
     .facts { display: flex; flex-direction: column; gap: 6px; font-size: 15px; }
+    .none { font-size: 15px; }
     .facts dd { font-weight: 600; white-space: nowrap; }
     /* Three numbers beside each other. */
     @container (min-width: 700px) {
@@ -1570,6 +2061,10 @@ class SolarCard extends TnbCard {
     this.write("since", `sent to TNB since ${core.dateText(data.cycle.start)}`);
     this.write("credit", credit);
     this.write("balance", balance);
+    this.write("expires", core.expiryText(data));
+    const off = core.withoutNem(data);
+    this.write("none", off ? "No NEM credit" : "");
+    for (const part of [".facts", ".explains"]) this.shadowRoot.querySelector(part).hidden = off;
   }
 }
 
@@ -1674,6 +2169,7 @@ define("tnb-bill-card", BillCard, "bill so far", "The bill of this cycle, line b
 define("tnb-rates-card", RatesCard, "today's rates", "Today's peak and off-peak hours, and now. For the Time of Use tariff.");
 define("tnb-afa-rate-card", AfaRateCard, "AFA rate", "The AFA rate and where it comes from, with a field for your own.");
 define("tnb-history-card", HistoryCard, "history", "Your last 12 bills, and the energy of each day or month.");
+define("tnb-check-card", CheckCard, "check with TNB", "Your meter beside TNB's own figures, day by day. For homes with the MyTNB integration.");
 define("tnb-solar-card", SolarCard, "solar", "Energy sent to TNB, the credit on this bill and the NEM balance. For homes with an export sensor.");
 
 /** When the other files are there. Not for a second copy of this file, whose cards are not the ones in use. */

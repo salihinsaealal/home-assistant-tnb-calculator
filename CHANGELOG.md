@@ -2,6 +2,55 @@
 
 All notable changes to TNB Calculator will be documented in this file.
 
+## [5.2.0] - 2026-12-31
+
+**New: check your meter against TNB's own figures, and use those instead when your meter is wrong.**
+The solar credit is corrected too.
+
+### Before you update
+- **Solar homes: your running bill and your NEM balance can change.** The balance is worked out again
+  from this year's bills, unless you have set it yourself since the last one. It can become lower, but
+  never higher. Compare it with your last TNB bill, and correct it with `calibrate_nem_balance` if
+  needed. Bills of closed months stay as they are, unless you sync the last one with TNB. Its bill then
+  uses the solar credit that the month before left.
+- **Solar without NEM?** Turn off **My solar export is under NEM** in Configure after the update.
+- **Did you paste the dashboard before?** Paste `dashboards/tnb_calculator_cards.yaml` again to get the
+  new card, or add only that card: **TNB: check with TNB**.
+
+### Added
+- **Check with TNB,** a new card. It shows your meter beside TNB's figures, day by day, and says if
+  they tally, differ, or if your meter looks swapped. It needs the separate
+  [MyTNB](https://github.com/feiming/homeassistant-MyTNB) integration, which is made by
+  someone else and is optional. Without it, the card is hidden. TNB's data is about two days late.
+- **Sync.** It replaces your meter's import by TNB's in every hour that TNB has. Other hours and the
+  export stay from your meter. You see the import and the bill before and after, and nothing changes
+  until you confirm. There is no automatic sync.
+  - It works for the running month and for the last closed one.
+  - The past hours of TNB Calculator's own energy sensors are corrected in Home Assistant's history.
+    Your meter's own history does not change, so an Energy dashboard that reads your meter directly
+    keeps its figures.
+- **TNB's bill for the last closed month.** With its import and export, the month gets exactly those
+  figures. On Time of Use, MyTNB cannot read them from the bill, so you type them in. They are optional.
+- **Undo** brings back your meter's figures, the bill and the NEM balance, and keeps what was counted
+  since. It is possible until the next month closes.
+- **TNB's data in its own colour.** In the **Day** view of the History card, import from TNB is green.
+  The bill card says up to which day the usage is from TNB.
+- **Actions** `tnb_calculator.sync_with_tnb` and `tnb_calculator.undo_sync`, for automations.
+- **A setting for NEM,** in setup and in Configure. It is on unless you turn it off. When it is off,
+  your export is shown but gives no credit.
+- **The NEM credit on the house,** beside the TNB pole. In December it says when the credit expires.
+
+### Changed
+- **The NEM balance is used on the next bill.** Before, it was only shown and only grew. It expires on
+  31 December, as with TNB.
+
+### Fixed
+- **Home power without a solar reading.** When the solar sensor is offline, the house shows what the home
+  buys from TNB: as the home's power at night, and as "1,650 W or more" by day. Before, it showed nothing.
+- **Solar credit:** export is credited only up to the kWh you imported, and the rest goes on to the
+  next month in kWh. Before, all of the export was credited, and the rest was worked out from money.
+  Each line of the credit is now rounded, as on TNB's bill. Checked against two real Time of Use bills.
+
 ## [5.1.0] - 2026-12-29
 
 **New: a 3D house on the home card.** Bills are calculated as before.

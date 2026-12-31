@@ -213,6 +213,23 @@ def allocate(
     return shares
 
 
+def by_hour(span: Span) -> dict[int, float]:
+    """Spread a span evenly over its time, as kWh per hour since 1970 (UTC)."""
+    start = span.start.timestamp()
+    end = span.end.timestamp()
+    if end <= start:
+        return {int(end // 3600): span.kwh}
+
+    hours: dict[int, float] = {}
+    at = start
+    while at < end:
+        hour = int(at // 3600)
+        piece_end = min((hour + 1) * 3600, end)
+        hours[hour] = span.kwh * ((piece_end - at) / (end - start))
+        at = piece_end
+    return hours
+
+
 # --- Rises and falls --------------------------------------------------------
 
 

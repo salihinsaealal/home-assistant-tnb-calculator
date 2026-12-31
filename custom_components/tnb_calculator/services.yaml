@@ -398,17 +398,17 @@ fetch_all_rates:
 calibrate_nem_balance:
   name: Calibrate NEM Credit Balance
   description: |
-    Set the persistent NEM (Net Energy Metering) credit balance in kWh.
+    Set the NEM (Net Energy Metering) credit balance in kWh, as on your last TNB bill.
     
-    This is the rolling excess solar credit that TNB tracks across billing months.
-    When your solar export exceeds your import charges, the excess kWh are banked
-    and carried forward. Use this service to sync the balance with your actual TNB bill.
+    When you export more than you import in a month, the rest of the kWh goes on to the
+    next month and lowers that bill. The value is the balance before the running bill,
+    which then uses it.
     
-    Set to 0 to clear the balance.
+    The balance expires on 31 December. Set it to 0 to clear it.
   fields:
     nem_balance_kwh:
       name: NEM Balance (kWh)
-      description: The NEM credit balance in kWh from your TNB bill
+      description: The NEM credit in kWh that your last TNB bill carried on to the next month
       required: true
       example: 150.0
       selector:
@@ -463,3 +463,109 @@ calibrate_monthly_cost:
           max: 2030
           step: 1
           mode: box
+
+sync_with_tnb:
+  name: Sync with TNB
+  description: |
+    Take over TNB's import for every hour that TNB has. The other hours stay from your meter,
+    and so does the export. A correction of the import that you made before ends with it.
+    
+    This needs the MyTNB integration, which brings TNB's usage into Home Assistant. TNB is
+    normally about 2 days late. A later sync takes the newer hours.
+    
+    The last closed month can be synced until the next one closes. Its bill is then calculated
+    again, and so is the NEM balance that it left. With the import and export of TNB's bill,
+    the month gets exactly those. If MyTNB knows them they are used by themselves, else you
+    can type them in. After that the month is final: usage that comes in late no longer
+    changes it.
+    
+    Automations may call it too. When a sync is not possible, the call fails and says why.
+    Use `undo_sync` to go back.
+  fields:
+    cycle:
+      name: Month
+      description: The billing month to sync, the running one (`current`) or the last closed one (`last`).
+      required: true
+      example: "current"
+      selector:
+        select:
+          options:
+            - label: Running month
+              value: current
+            - label: Last closed month
+              value: last
+    billed_import:
+      name: Import on the Bill (kWh)
+      description: >-
+        The import on TNB's bill, only for the last closed month. On Time of Use it is peak and
+        off-peak together. Leave it empty to sync by the hour.
+      required: false
+      example: 350
+      selector:
+        number:
+          min: 0
+          max: 100000
+          step: 0.01
+          mode: box
+          unit_of_measurement: "kWh"
+    billed_export:
+      name: Export on the Bill (kWh)
+      description: >-
+        The export on the same bill, peak and off-peak together. It is needed together with the
+        import, but not used if you have no export sensor.
+      required: false
+      example: 120
+      selector:
+        number:
+          min: 0
+          max: 100000
+          step: 0.01
+          mode: box
+          unit_of_measurement: "kWh"
+    mark:
+      name: Mark of the Preview
+      description: >-
+        Leave it empty. The card "Check with TNB" fills it in, so that a sync is refused when
+        TNB's figures are no longer the ones that you have seen.
+      required: false
+      selector:
+        text:
+    entry_id:
+      name: Home
+      description: Only needed if you have set up more than one home. Without it, the home that started last is used.
+      required: false
+      selector:
+        config_entry:
+          integration: tnb_calculator
+
+undo_sync:
+  name: Undo the Sync with TNB
+  description: |
+    Go back to the usage of your own meter, as it was before the first sync of the month.
+    Everything counted since then stays, and an earlier correction comes back.
+    
+    For the last closed month its bill and the NEM balance go back too. A balance that you have
+    set since stays. Once the next month closes, it is too late.
+    
+    It works without the MyTNB integration too. It is not possible after you have set the
+    import with `set_import_energy_values`, or if the import would go below 0.
+  fields:
+    cycle:
+      name: Month
+      description: The billing month of the sync, the running one (`current`) or the last closed one (`last`).
+      required: true
+      example: "current"
+      selector:
+        select:
+          options:
+            - label: Running month
+              value: current
+            - label: Last closed month
+              value: last
+    entry_id:
+      name: Home
+      description: Only needed if you have set up more than one home. Without it, the home that started last is used.
+      required: false
+      selector:
+        config_entry:
+          integration: tnb_calculator

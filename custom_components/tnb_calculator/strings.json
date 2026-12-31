@@ -7,8 +7,12 @@
         "data": {
           "import_entity": "Import Energy Entity",
           "export_entity": "Export Energy Entity (Optional)",
+          "nem": "My solar export is under NEM",
           "calendarific_api_key": "Calendarific API Key (Optional - enables ToU calculations)",
           "billing_start_day": "Billing Start Day"
+        },
+        "data_description": {
+          "nem": "TNB takes exported kWh off your bill and carries the rest to next month, until 31 December. Turn this off if you have solar without NEM: the export is still shown, but gives no credit."
         }
       }
     },
@@ -45,12 +49,16 @@
         "data": {
           "import_entity": "Import Energy Entity",
           "export_entity": "Export Energy Entity (Optional)",
+          "nem": "My solar export is under NEM",
           "calendarific_api_key": "Calendarific API Key (Optional - enables ToU calculations)",
-          "billing_start_day": "Billing Start Day"
+          "billing_start_day": "Billing Start Day",
+          "tnb_statistic": "Your meter in MyTNB"
         },
         "data_description": {
           "import_entity": "Replaced your meter? Choose the new one here. Totals, history and settings are kept, and counting goes on from its present reading.",
-          "billing_start_day": "A change does not reset anything today. The present billing cycle ends the day before the new day next comes."
+          "billing_start_day": "A change does not reset anything today. The present billing cycle ends the day before the new day next comes.",
+          "nem": "TNB takes exported kWh off your bill and carries the rest to next month, until 31 December. Turn this off if you have solar without NEM: the export is still shown, but gives no credit.",
+          "tnb_statistic": "MyTNB has more than one meter. Choose the one of this home, to compare it with your own meter. The number is the meter or account number on your TNB bill."
         },
         "sections": {
           "cards": {
@@ -146,6 +154,89 @@
           "not_loaded": "TNB Calculator is not running. Try again once it has started."
         }
       }
+    }
+  },
+  "exceptions": {
+    "sync_no_last": {
+      "message": "There is no closed month yet that can be changed."
+    },
+    "sync_bill_only_last": {
+      "message": "The figures of a bill can only be used for the last month."
+    },
+    "sync_bill_both": {
+      "message": "Type in both the import and the export of the bill, or neither."
+    },
+    "sync_no_mytnb": {
+      "message": "There is no usage from TNB in Home Assistant. It comes from the MyTNB integration."
+    },
+    "sync_choose_meter": {
+      "message": "MyTNB has more than one meter. First choose yours in Configure."
+    },
+    "sync_cannot_read": {
+      "message": "TNB's usage could not be read from Home Assistant. Try again later."
+    },
+    "sync_stopped": {
+      "message": "TNB Calculator is restarting. Try again in a minute."
+    },
+    "sync_changed": {
+      "message": "TNB's figures have changed. Look at them again."
+    },
+    "sync_closed_before": {
+      "message": "A part of this month was closed too early, because the clock was wrong. So this month cannot be synced while it runs."
+    },
+    "sync_nothing_yet": {
+      "message": "TNB has no usage for this month yet. It is normally about 2 days late."
+    },
+    "sync_only_days": {
+      "message": "TNB has only whole days for this month, without the hours. Time of Use needs the hours."
+    },
+    "sync_hours_missing": {
+      "message": "Some usage of this month was counted without its hours. TNB must have every hour up to {until} to replace it, and some are missing."
+    },
+    "sync_hours_missing_last": {
+      "message": "Some usage of this month was counted without its hours. TNB must have every hour of the month to replace it, and some are missing."
+    },
+    "bill_no_figures": {
+      "message": "MyTNB does not have the import and export of the bill."
+    },
+    "bill_no_date": {
+      "message": "MyTNB does not say of which date the bill is."
+    },
+    "bill_other_month": {
+      "message": "The bill in MyTNB is of another month."
+    },
+    "bill_hours_missing": {
+      "message": "TNB has too few hours of this month to check the bill."
+    },
+    "bill_differs": {
+      "message": "The import on the bill does not match TNB's hours of this month. TNB may lack some hours, or the bill is of other days than your billing month here."
+    },
+    "bill_balance_expired": {
+      "message": "The NEM credit of that year has expired, so the balance on the bill is not used."
+    },
+    "bill_balance_was_set": {
+      "message": "You have set the NEM balance yourself, so it stays."
+    },
+    "bill_balance_other_month": {
+      "message": "MyTNB has the NEM balance of another month, so it is worked out from the import and export."
+    },
+    "bill_balance_unsure": {
+      "message": "The NEM balance in MyTNB may be of the month before, so it is worked out from the import and export."
+    },
+    "undo_nothing": {
+      "message": "This month has no sync to undo."
+    },
+    "undo_correcting": {
+      "message": "The past hours in Home Assistant are still being corrected. Undo is possible after that, normally within about an hour."
+    },
+    "undo_import_was_set": {
+      "message": "You have set the import of this month since the sync, so it cannot be undone."
+    },
+    "undo_not_known": {
+      "message": "What this month was before its sync is no longer known, because the stored data was damaged or the clock was wrong. So it cannot be undone."
+    },
+    "undo_below_zero": {
+      "message": "You have lowered the import since the sync, so Undo would make it less than nothing. Raise it again with an adjustment first."
     }
   }
 }

@@ -1,7 +1,8 @@
 """Config flow for TNB Calculator integration."""
+import asyncio
 import logging
-from collections.abc import Mapping
-from typing import Any, Dict, Optional
+from collections.abc import Mapping, Sequence
+from typing import Any, Dict, List, Optional
 
 import voluptuous as vol
 from aiohttp import ClientError
@@ -22,6 +23,7 @@ from .const import (
     CONF_CALENDARIFIC_API_KEY,
     CONF_EXPORT_ENTITY,
     CONF_IMPORT_ENTITY,
+    CONF_NEM,
     CONF_BILLING_START_DAY,
     CONF_CARDS,
     CONF_GRID_POWER,
@@ -29,11 +31,13 @@ from .const import (
     CONF_REPLACED_EXPORT,
     CONF_REPLACED_IMPORT,
     CONF_SOLAR_POWER,
+    CONF_TNB_STATISTIC,
     CONF_WEATHER,
     DOMAIN,
 )
 from .cycle import configured_day
 from .sensor import async_has_moved, storage_key
+from .tnb_source import async_find
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -41,6 +45,7 @@ ALLOWED_DOMAINS = {"sensor", "utility_meter"}
 ALLOWED_DEVICE_CLASSES = {"energy"}
 ALLOWED_STATE_CLASSES = {"total", "total_increasing", "measurement"}
 POWER_UNITS = {"W", "kW"}
+TNB_FIND_TIMEOUT = 3  # seconds; Configure must open also when the recorder is busy
 
 
 def _is_allowed_unit(unit: Optional[str]) -> bool:
@@ -228,8 +233,10 @@ def _clean(source: Mapping[str, Any]) -> Dict[str, Any]:
     return {
         CONF_IMPORT_ENTITY: text(CONF_IMPORT_ENTITY),
         CONF_EXPORT_ENTITY: text(CONF_EXPORT_ENTITY),
+        CONF_NEM: bool(source.get(CONF_NEM, True)),
         CONF_CALENDARIFIC_API_KEY: text(CONF_CALENDARIFIC_API_KEY),
         CONF_BILLING_START_DAY: configured_day(source.get(CONF_BILLING_START_DAY)),
+        CONF_TNB_STATISTIC: text(CONF_TNB_STATISTIC),
         CONF_GRID_POWER: text(CONF_GRID_POWER, cards),
         CONF_GRID_POWER_REVERSED: bool(cards.get(CONF_GRID_POWER_REVERSED)) or None,
         CONF_SOLAR_POWER: text(CONF_SOLAR_POWER, cards),
@@ -291,10 +298,24 @@ def _find_other_user(hass, entry, import_entity: str) -> Optional[str]:
     return None
 
 
-def _form_schema(values: Dict[str, Any], *, cards: bool = False) -> vol.Schema:
+async def _async_tnb_choices(hass) -> List[str]:
+    """Return MyTNB's statistics when there are several to choose from."""
+    try:
+        async with asyncio.timeout(TNB_FIND_TIMEOUT):
+            found = await async_find(hass)
+    except Exception as ex:  # pylint: disable=broad-except
+        _LOGGER.debug("Cannot look for MyTNB's statistics: %r", ex)
+        return []
+    return found if len(found) > 1 else []
+
+
+def _form_schema(
+    values: Dict[str, Any], *, cards: bool = False, tnb: Sequence[str] = ()
+) -> vol.Schema:
     """Return the form, filled in with these settings.
 
-    Only Configure asks for the card settings.
+    Only Configure asks for the card settings, and for one of MyTNB's statistics
+    (`tnb`) when there are several.
 
     A field that can be cleared has a suggested value. With a default, Home
     Assistant would put the old value back.
@@ -328,12 +349,24 @@ def _form_schema(values: Dict[str, Any], *, cards: bool = False) -> vol.Schema:
                 CONF_IMPORT_ENTITY, default=values[CONF_IMPORT_ENTITY] or vol.UNDEFINED
             ): selector_meter,
             optional(CONF_EXPORT_ENTITY): selector_meter,
+            vol.Optional(CONF_NEM, default=values[CONF_NEM]): selector.BooleanSelector(),
             optional(CONF_CALENDARIFIC_API_KEY): selector_api,
             vol.Optional(
                 CONF_BILLING_START_DAY, default=values[CONF_BILLING_START_DAY]
             ): selector_billing_day,
         }
     )
+    if tnb:
+        chosen = values[CONF_TNB_STATISTIC]
+        # Not one that is gone, which the form would refuse.
+        suggested = {"suggested_value": chosen} if chosen in tnb else None
+        schema = schema.extend({
+            vol.Optional(CONF_TNB_STATISTIC, description=suggested): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=list(tnb), mode=selector.SelectSelectorMode.DROPDOWN
+                )
+            )
+        })
     if not cards:
         return schema
 
@@ -401,14 +434,21 @@ class TNBCalculatorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 class TNBCalculatorOptionsFlow(config_entries.OptionsFlow):
     """Handle options flow for TNB Calculator."""
 
+    # MyTNB's statistics in the form, which stay the same while it is open
+    _tnb: Optional[List[str]] = None
+
     async def async_step_init(self, user_input=None):
         """Handle the initial step."""
         entry = self.config_entry
         errors: Dict[str, str] = {}
         old = values = _clean({**entry.data, **entry.options})
+        if self._tnb is None:
+            self._tnb = await _async_tnb_choices(self.hass)
 
         if user_input is not None:
             values = _clean(user_input)
+            if not self._tnb:  # not asked, so not cleared either
+                values[CONF_TNB_STATISTIC] = old[CONF_TNB_STATISTIC]
             errors = await _async_find_errors(self.hass, values, old)
             if values[CONF_IMPORT_ENTITY] != old[CONF_IMPORT_ENTITY] and not errors:
                 error = _find_other_user(self.hass, entry, values[CONF_IMPORT_ENTITY])
@@ -421,7 +461,7 @@ class TNBCalculatorOptionsFlow(config_entries.OptionsFlow):
 
         return self.async_show_form(
             step_id="init",
-            data_schema=_form_schema(values, cards=True),
+            data_schema=_form_schema(values, cards=True, tnb=self._tnb),
             errors=errors,
         )
 

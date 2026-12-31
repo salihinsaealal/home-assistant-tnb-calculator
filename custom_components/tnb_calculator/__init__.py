@@ -23,7 +23,7 @@ from .const import (
     WEBHOOK_ID,
 )
 from .entity import GROUP_OF, create_devices, solar_wanted
-from .sensor import TNBDataCoordinator, threshold_issue_id
+from .sensor import TNBDataCoordinator, refusal, threshold_issue_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -115,6 +115,23 @@ SERVICE_CALIBRATE_MONTHLY_COST_SCHEMA = vol.Schema({
     ),
     vol.Optional("month"): vol.All(vol.Coerce(int), vol.Range(min=1, max=12)),
     vol.Optional("year"): vol.All(vol.Coerce(int), vol.Range(min=2020, max=2030)),
+})
+
+SERVICE_SYNC_SCHEMA = vol.Schema({
+    vol.Required("cycle"): vol.In(["current", "last"]),
+    vol.Optional("billed_import"): vol.All(
+        vol.Coerce(float), vol.Range(min=0, max=100000)
+    ),
+    vol.Optional("billed_export"): vol.All(
+        vol.Coerce(float), vol.Range(min=0, max=100000)
+    ),
+    vol.Optional("mark"): cv.string,
+    vol.Optional("entry_id"): cv.string,
+})
+
+SERVICE_UNDO_SYNC_SCHEMA = vol.Schema({
+    vol.Required("cycle"): vol.In(["current", "last"]),
+    vol.Optional("entry_id"): cv.string,
 })
 
 
@@ -480,6 +497,45 @@ Monthly Export: {coordinator.data.get('export_energy', 0):.2f} kWh
             schema=SERVICE_CALIBRATE_MONTHLY_COST_SCHEMA,
         )
         
+        async def handle_sync_with_tnb(call: ServiceCall) -> None:
+            """Handle taking over TNB's usage by the hour."""
+            # With several homes, the one that was set up last has the action.
+            coordinator_data = hass.data[DOMAIN].get(call.data.get("entry_id", entry.entry_id))
+            if not coordinator_data or "coordinator" not in coordinator_data:
+                raise refusal("sync_stopped")
+            
+            coordinator: TNBDataCoordinator = coordinator_data["coordinator"]
+            await coordinator.async_sync_with_tnb(
+                call.data["cycle"],
+                call.data.get("billed_import"),
+                call.data.get("billed_export"),
+                call.data.get("mark"),
+            )
+        
+        hass.services.async_register(
+            DOMAIN,
+            "sync_with_tnb",
+            handle_sync_with_tnb,
+            schema=SERVICE_SYNC_SCHEMA,
+        )
+        
+        async def handle_undo_sync(call: ServiceCall) -> None:
+            """Handle going back to the meter's own usage."""
+            # With several homes, the one that was set up last has the action.
+            coordinator_data = hass.data[DOMAIN].get(call.data.get("entry_id", entry.entry_id))
+            if not coordinator_data or "coordinator" not in coordinator_data:
+                raise refusal("sync_stopped")
+            
+            coordinator: TNBDataCoordinator = coordinator_data["coordinator"]
+            await coordinator.async_undo_sync(call.data["cycle"])
+        
+        hass.services.async_register(
+            DOMAIN,
+            "undo_sync",
+            handle_undo_sync,
+            schema=SERVICE_UNDO_SYNC_SCHEMA,
+        )
+        
         # Register webhook for tariff updates
         async def handle_tariff_webhook(hass: HomeAssistant, webhook_id: str, request) -> None:
             """Handle incoming webhook for tariff rate updates."""
@@ -520,6 +576,9 @@ Monthly Export: {coordinator.data.get('export_energy', 0):.2f} kWh
         _LOGGER.info("TNB Calculator tariff webhook registered: %s", webhook_url)
 
         coordinator.start_rate_checks(entry)
+        coordinator.fill_hours_later(entry)
+        coordinator.watch_tnb(entry)
+        coordinator.correct_past_later(entry)
         return True
 
     except ConfigEntryNotReady:

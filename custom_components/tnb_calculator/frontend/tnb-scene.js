@@ -2,7 +2,7 @@
 // its drawing (sceneMarkup, SCENE_CSS), and the two together (paint). tnb-house.js draws the cables and labels on it.
 // No imports: the card passes in what tnb-core.js works out.
 
-export const VERSION = "5.1.0"; // Checked by tnb-cards.js.
+export const VERSION = "5.2.0"; // Checked by tnb-cards.js.
 
 // ---- what it shows ----
 

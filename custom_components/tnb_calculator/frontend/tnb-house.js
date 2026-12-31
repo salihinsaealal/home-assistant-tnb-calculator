@@ -1,7 +1,7 @@
 // The house on the home card: which pictures it is made of, and the light that runs through its cables.
 // The pictures come from art/house/. Without them tnb-scene.js draws a flat house, with the same cables on it.
 
-export const VERSION = "5.1.0"; // Checked by tnb-cards.js.
+export const VERSION = "5.2.0"; // Checked by tnb-cards.js.
 
 // ---- the pictures ----
 
@@ -76,7 +76,7 @@ export function files(view) {
 // ---- where things are ----
 
 const UNITS = { house: [1000, 720], flat: [1200, 540] }; // The size of each drawing in units. Lanes and labels use them.
-const NARROW = 760, NO_LABELS = 340; // In px.
+const NARROW = 760, NO_LABELS = 340, FLAT_POLE = 540; // In px.
 /** What each label points at and where its line ends, in units: on a wide card, and on a narrow one. */
 const LABELS = {
   house: [
@@ -91,7 +91,13 @@ const LABELS = {
   ],
 };
 
-/** The place of the drawing, the labels and the tag beside the meter, in px of the card's picture. */
+/**
+ * Where the NEM credit starts and where its last line ends, in units: at the top of the pole. Where the flat
+ * drawing shows its pole, it is on the left of it, because a white cloud is on the right.
+ */
+const CREDIT = { house: { wide: [782, 109], small: [782, 93] }, flat: { wide: [915, 172, "left"], small: [930, 168] } };
+
+/** The place of the drawing, the labels, the NEM credit and the tag beside the meter, in px of the card's picture. */
 export function layout(width, height, flat) {
   const kind = flat ? "flat" : "house", [w, h] = UNITS[kind], narrow = width < NARROW;
   let scale, x, y;
@@ -106,6 +112,7 @@ export function layout(width, height, flat) {
     [x, y] = [width * 0.55 - w * scale / 2, (height - h * scale) / 2 + 4];
   }
   const at = ([a, b]) => [within(x + a * scale, 0, width), within(y + b * scale, 0, height)];
+  const credit = (place) => ({ x: at(place)[0], bottom: at(place)[1], side: place[2] });
   const spot = (place) => (typeof place === "string" ? [PATHS[place][0][0] * w, PATHS[place][0][1] * h] : place);
   return {
     scale, box: { x, y, width: w * scale, height: h * scale },
@@ -113,6 +120,7 @@ export function layout(width, height, flat) {
       const to = narrow ? small : wide;
       return { name, from: at(spot(from)), to: at(to), side: to[2] };
     }),
+    credit: width < NO_LABELS ? null : credit(CREDIT[kind][width < (flat ? FLAT_POLE : NARROW) ? "small" : "wide"]),
     tag: at(flat ? [828, 372] : [spot("a_meter")[0] + 28, spot("a_meter")[1]]),
   };
 }
@@ -203,14 +211,17 @@ export const HOUSE_MARKUP = `<div class="skies" aria-hidden="true">${layers("sky
   <div class="flat" data-h="flat" hidden></div>
   <svg class="leads" aria-hidden="true">${NAMES.map((name) => `<g data-lead="${name}" hidden><path/><circle r="3.4"/></g>`).join("")}</svg>
   <canvas aria-hidden="true"></canvas>
-  ${NAMES.map((name) => `<div class="tag" data-tag="${name}" hidden><b></b><span></span></div>`).join("")}
+  ${NAMES.map((name) => `<div class="tag" data-tag="${name}" hidden><b><span></span><small></small></b><span></span></div>`).join("")}
+  <div class="credit" data-h="credit" hidden></div>
   <div class="afa" data-h="afa" hidden></div>`;
+/** Where the NEM credit is said on a card without labels. It goes below `.house`. */
+export const UNDER_MARKUP = `<p class="sub" data-h="under" hidden></p>`;
 
 export const HOUSE_CSS = `
   .house { color: #1a1e21; }
   .house.white { color: #fff; }
   .house > .skies, .house > .flat, .house > canvas, .house > .leads, .house > .mist, .house > .flash { position: absolute; inset: 0; width: 100%; height: 100%; }
-  .house > canvas, .house > .leads, .house > .tag, .house > .afa { pointer-events: none; }
+  .house > canvas, .house > .leads, .house > .tag, .house > .credit, .house > .afa { pointer-events: none; }
   .sky { position: absolute; inset: 0; opacity: 0; }
   .sky.day { background: linear-gradient(#cbd9e3, #eef0ed 72%); }
   .sky.dusk { background: linear-gradient(#3a3c55, #6d5a66 70%, #7a6261); }
@@ -236,6 +247,9 @@ export const HOUSE_CSS = `
   .tag { position: absolute; left: 0; top: 0; line-height: 1.15; font-size: 14px; font-weight: 500; white-space: nowrap; }
   .tag b { display: block; font-size: clamp(20px, 2.3cqw, 28px); font-weight: 700; }
   .tag.plain b { font-size: 15px; }
+  .tag small { font-size: 14px; }
+  .credit { position: absolute; left: 0; top: 0; line-height: 1.15; font-size: 14px; font-weight: 500; text-wrap: balance; }
+  .credit.side { text-align: right; }
   .afa {
     position: absolute; left: 0; top: 0; display: flex; align-items: center; gap: 7px; padding: 7px 11px 7px 9px; border-radius: 99px;
     background: #15191d; color: #fff; font-size: 13px; font-weight: 700; line-height: 1; white-space: nowrap;
@@ -243,11 +257,14 @@ export const HOUSE_CSS = `
   .afa::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: #ffc02e; }
   .afa.near { background: #ffc02e; color: #231800; }
   .afa.near::before { background: #231800; }
-  .flat-drawing .tag { text-shadow: 0 1px 3px rgba(8,24,46,.9), 0 0 14px rgba(8,24,46,.75); }
+  .flat-drawing .tag, .flat-drawing .credit { text-shadow: 0 1px 3px rgba(8,24,46,.9), 0 0 14px rgba(8,24,46,.75); }
   @keyframes cloud { from { transform: translateX(-9%); } to { transform: translateX(14%); } }
   @keyframes flash { 0%, 91% { opacity: 0; } 92% { opacity: .5; } 94% { opacity: .1; } 95% { opacity: .4; } 98%, 100% { opacity: 0; } }
 `;
 
+const LINE = 100; // The longest part of the NEM credit that stays on one line, in px.
+const LONG = 270; // On a wide card it takes a second line from here on. The headline can be long too.
+const SOLAR = 85; // The widest usual label of the panels, so that the credit does not move with the power.
 const PATIENCE = 5000; // How long the place of the house stays empty before the flat drawing comes.
 const PAUSES = [1000, 2000, 5000, 10000, 30000]; // After each failed try. The last one goes on.
 const FRAME = 31; // ms. On a screen with 60 or 120 pictures a second this gives 30.
@@ -278,6 +295,7 @@ function pointAt({ points, ends, length }, at) {
  */
 export class House {
   #node;
+  #under; // For the NEM credit. Null when the page has no place for it.
   #base;
   #onFlat;
   #view = null;
@@ -297,13 +315,14 @@ export class House {
 
   constructor(root, base, onFlat) {
     this.#node = root.querySelector(".house");
+    this.#under = root.querySelector('[data-h="under"]');
     this.#base = base;
     this.#onFlat = onFlat;
   }
 
   /**
-   * Show this. `view` is { hour, weather, solar, decoration, cables, labels, tag, still, flat, title }: `cables` from
-   * cables(), `labels` a list of { name, text, note }, `tag` from limitTag(), `still` when nothing may move.
+   * Show this. `view` is { hour, weather, solar, decoration, cables, labels, credit, tag, still, flat, title }: `cables` from
+   * cables(), `labels` a list of { name, text, more, note } (`more`: small words after the text), `credit` from nemLabel(), `tag` from limitTag(), `still` when nothing may move.
    */
   update(view) {
     this.#view = view;
@@ -312,11 +331,14 @@ export class House {
       const label = view.labels.find((l) => l.name === name), node = this.#node.querySelector(`[data-tag="${name}"]`);
       if (label) {
         const [text, note] = node.children;
-        text.textContent = label.text;
+        text.children[0].textContent = label.text;
+        text.children[1].textContent = label.more ?? "";
         note.textContent = label.note;
         node.classList.toggle("plain", !/\d/.test(label.text));
       }
     }
+    // A line ends only between its parts: "NEM credit", "20 kWh," and "expires 31 Dec".
+    if (view.credit) for (const node of [this.#part("credit"), this.#under]) if (node) node.textContent = view.credit.replace(/ (?=credit|kWh|31|Dec)/g, "\u00a0");
     const afa = this.#part("afa");
     if (view.tag) afa.textContent = view.tag.text;
     afa.classList.toggle("near", Boolean(view.tag?.near));
@@ -493,7 +515,7 @@ export class House {
       canvas.height = Math.round(height * ratio);
       place.ratio = ratio;
     }
-    const { labels, tag } = this.#place, bare = !this.#flat && !this.#shown; // Nothing to point at yet.
+    const { labels, credit, tag } = this.#place, bare = !this.#flat && !this.#shown; // Nothing to point at yet.
     for (const name of NAMES) {
       const at = labels?.find((l) => l.name === name), shown = !bare && at && view.labels.some((l) => l.name === name);
       const node = this.#node.querySelector(`[data-tag="${name}"]`), lead = this.#node.querySelector(`[data-lead="${name}"]`);
@@ -507,9 +529,25 @@ export class House {
       const wide = node.offsetWidth || 0, high = node.offsetHeight || 0;
       this.#put(node, within(side === "left" ? to[0] - wide - 8 : to[0] + 8, 8, Math.max(8, width - wide - 8)), within(to[1], 4, height - high - 4));
     }
+    this.#credit(credit, labels, width, bare);
     const afa = this.#part("afa");
     afa.hidden = bare || !view.tag;
     if (!afa.hidden) this.#put(afa, Math.min(tag[0], width - (afa.offsetWidth || 0) - 8), tag[1] - (afa.offsetHeight || 0) / 2);
+  }
+
+  /** The NEM credit at the top of the pole, in one to four lines, or below the picture when there is no room for it. */
+  #credit(at, labels, width, bare) {
+    const node = this.#part("credit"), text = this.#view.credit, solar = this.#node.querySelector('[data-tag="solar"]');
+    const beside = !at ? 0 : solar.hidden ? 0 : labels.find((l) => l.name === "solar").to[0] + 8 + Math.max(SOLAR, solar.offsetWidth || 0);
+    const left = at?.side === "left", room = Math.min(LONG, (left ? at.x : width - 8) - beside - 8), fits = Boolean(at) && room >= LINE;
+    node.hidden = bare || !text || !fits;
+    if (this.#under) this.#under.hidden = !text || fits;
+    if (node.hidden) return;
+    node.style.setProperty("max-width", `${Math.floor(room)}px`);
+    const wide = node.offsetWidth || 0, high = node.offsetHeight || 0;
+    const x = left ? at.x - wide : Math.min(at.x + 8, width - wide - 8);
+    node.classList.toggle("side", left || x < at.x + 8); // It ends at the pole, or at the side of the card.
+    this.#put(node, Math.max(8, x), Math.max(4, at.bottom - high));
   }
 
   #put(node, x, y) {

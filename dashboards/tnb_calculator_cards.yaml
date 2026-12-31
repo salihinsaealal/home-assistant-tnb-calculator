@@ -1,11 +1,12 @@
-# TNB Calculator dashboard, for version 5.0 and later. The cards come with the
+# TNB Calculator dashboard, for version 5.2 and later. The cards come with the
 # integration, so nothing else from HACS is needed.
 #
 # How to use it: see "Cards Dashboard" in dashboards/README.md. In short, make a new
 # empty dashboard and paste all of this into its Raw configuration editor.
 #
 # It names no entities, so it also works if you renamed them. The rates card hides
-# itself without Time of Use, and the solar card without an export sensor.
+# itself without Time of Use, the solar card without an export sensor, and the card
+# "Check with TNB" without the MyTNB integration.
 #
 # All cards are in one section, because Home Assistant makes cards beside each other
 # equally high only within a section. It is 3 columns wide on a large screen, 2 on a
@@ -33,6 +34,9 @@ views:
           - type: custom:tnb-history-card
             grid_options:
               columns: 24
+          - type: custom:tnb-check-card
+            grid_options:
+              columns: full
           - type: custom:tnb-rates-card
             grid_options:
               columns: full

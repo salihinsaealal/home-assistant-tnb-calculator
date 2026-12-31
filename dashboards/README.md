@@ -4,13 +4,13 @@ Ready-made dashboards for the TNB Calculator integration.
 
 ## Cards Dashboard (recommended)
 
-`tnb_calculator_cards.yaml`, for TNB Calculator 5.0 and newer. The cards come with the integration, so you need nothing else from HACS. It shows your home, the AFA limit, the bill, the rates, the history and solar, on a computer and on a phone.
+`tnb_calculator_cards.yaml`, for TNB Calculator 5.2 and newer. The cards come with the integration, so you need nothing else from HACS. It shows your home, the AFA limit, the bill, the rates, the history and solar, on a computer and on a phone.
 
 <img src="https://raw.githubusercontent.com/salihinsaealal/home-assistant-tnb-calculator/master/images/dashboard.webp" alt="The TNB Calculator dashboard: a house with solar panels selling to TNB, the AFA limit, the bill so far, the history by day, today's rates, the AFA rate and solar" width="100%"/>
 
 ### Add it
 
-1. After the update to 5.0, reload the page in your browser once. In the phone app, close the app completely and open it again
+1. After the update, reload the page in your browser once. In the phone app, close the app completely and open it again
 2. Go to Settings > Dashboards, click **Add dashboard**, then **New dashboard from scratch**. Give it a name and open it
 3. Click the pencil (**Edit dashboard**), then the three dots, then **Raw configuration editor**
 4. Delete what is there and paste all of `tnb_calculator_cards.yaml`
@@ -19,6 +19,8 @@ Ready-made dashboards for the TNB Calculator integration.
 Do this in a **new** dashboard. Pasting replaces everything that was in it.
 
 **Did you paste it before 5.0.2?** The cards get better by themselves with the update. Only for the new arrangement, with three columns on a wide screen, you have to paste the file again.
+
+**Did you paste it before 5.2?** Paste it again to get the card **Check with TNB**, or add only that card as below.
 
 **Only want some of the cards?** Edit any dashboard, click **Add card** and search for "TNB".
 
@@ -45,13 +47,15 @@ They only change what the cards show, never your bill.
 | `custom:tnb-rates-card` | Today's peak and off-peak hours. Only shown with Time of Use |
 | `custom:tnb-afa-rate-card` | The AFA rate and where it comes from. Here you can set your own rate, or remove it |
 | `custom:tnb-history-card` | Your last 12 bills, and the energy of each day or month. See below |
+| `custom:tnb-check-card` | Your meter beside TNB's own figures, with **Sync** and **Undo**. Only shown with the MyTNB integration. [How it works](../README.md#check-with-tnb) |
 | `custom:tnb-solar-card` | Energy sent to TNB, the credit, and the NEM balance. Only shown with an export sensor |
 
-- **Day** in the History card shows each day of a billing cycle. Tap a bar for its energy from and to TNB. There is no bill for a single day
+- **Day** in the History card shows each day of a billing cycle. Tap a bar for its energy from and to TNB. There is no bill for a single day. After a sync with TNB, import from TNB is green
 - **Month** shows each billing cycle of a year. Tap a bar for its energy and bill, then **Show days** to open it. A month without a kept bill shows its energy only
 - The arrows go back as far as Home Assistant has the energy of your meter, or a bill is kept
 - **Peak colours and festive decorations** need Time of Use, so a Calendarific API key. There are decorations for Hari Raya, Chinese New Year, Deepavali, Merdeka and Malaysia Day
 - **The light in the cables** moves with the power: more power, more and faster light. Gold is your solar power, orange is TNB at the peak rate, blue is TNB off-peak, and grey is TNB without Time of Use
+- **NEM credit** beside the TNB pole is what is left after the running bill. In December it also says when it expires
 - **Close to the AFA limit**, the home card says beside the meter how much is left. **Above it**, the card says **AFA applies** with the extra cost, the power you buy glows brighter, and the usage over the limit is amber
 
 ### Settings of a card
@@ -102,7 +106,7 @@ You do not have to add the cards as a resource, also if you keep your resources 
 
 ### "Custom element doesn't exist: tnb-..."
 - Reload the page (Ctrl+F5 or Cmd+Shift+R). In the phone app, close it completely and open it again
-- Check that you installed 5.0 or newer and restarted Home Assistant
+- Check that you installed 5.0 or newer (5.2 or newer for `tnb-check-card`) and restarted Home Assistant
 
 More help with the cards is in the [troubleshooting guide](../troubleshooting.md#dashboard-cards).
 

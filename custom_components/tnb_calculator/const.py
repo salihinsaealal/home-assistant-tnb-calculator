@@ -10,6 +10,7 @@ DEFAULT_UPDATE_INTERVAL = 300  # 5 minutes
 # Configuration keys
 CONF_IMPORT_ENTITY = "import_entity"
 CONF_EXPORT_ENTITY = "export_entity"
+CONF_NEM = "nem"  # whether solar export is under NEM; on when missing
 CONF_CALENDARIFIC_API_KEY = "calendarific_api_key"
 # Options that Configure leaves for the next setup, which removes them once the
 # storage file has the result: {"from": entity ID or None, "at": ISO time}
@@ -18,13 +19,15 @@ CONF_REPLACED_EXPORT = "replaced_export"
 CONF_COUNTRY = "country"
 CONF_YEAR = "year"
 CONF_BILLING_START_DAY = "billing_start_day"
+# Which of MyTNB's statistics is this home's meter. Only asked when it has several.
+CONF_TNB_STATISTIC = "tnb_statistic"
 # What the dashboard cards show. No bill uses them.
 CONF_CARDS = "cards"  # their section in Configure; the options store them flat
 CONF_GRID_POWER = "grid_power"
 CONF_GRID_POWER_REVERSED = "grid_power_reversed"
 CONF_SOLAR_POWER = "solar_power"
 CONF_WEATHER = "weather"
-CONF_VERSION = "5.1.0"
+CONF_VERSION = "5.2.0"
 
 # Tariff defaults (can be overridden via service)
 DEFAULT_RETAILING_CHARGE = 10.0    # MYR fixed charge for usage above the AFA threshold

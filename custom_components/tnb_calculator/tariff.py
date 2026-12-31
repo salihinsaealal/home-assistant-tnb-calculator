@@ -79,7 +79,8 @@ class Bill:
     nem_ict: float
     nem_uncapped: float
     nem_applied: float
-    nem_excess_kwh: float  # kWh, not RM
+    nem_excess_kwh: float  # export above the import, in kWh, not RM
+    nem_balance_kwh: float  # what is left after this bill, with what was carried in
     total: float
     ict_rate: float  # RM/kWh, not rounded
 
@@ -144,11 +145,13 @@ def calculate_bill(
     rule_for: RuleFor,
     rates: Rates = Rates(),
     peak_kwh: float | None = None,
+    carried_kwh: float = 0.0,
 ) -> Bill:
     """Return the bill of the cycle from `start` to `end`, both included.
 
     `peak_kwh` is the imported energy at ToU peak times; None means the general
-    tariff.
+    tariff. `carried_kwh` is the NEM balance that earlier bills left; it is
+    credited like export.
     """
     total_days = (end - start).days + 1
     months = _split_by_month(import_kwh, start, end, rule_for)
@@ -227,19 +230,20 @@ def calculate_bill(
         else 0.0
     )
 
-    # Solar export is credited at the rates the import is charged at, never below
+    # Solar export is credited up to the imported kWh, at the rates the import is
+    # charged at, and the rest is carried on in kWh. The credit never goes below
     # zero charges and never against the taxes.
-    export_peak = min(total_peak, export_kwh)
-    export_offpeak = export_kwh - export_peak
-    nem_peak = -export_peak * peak_rate
-    nem_offpeak = -export_offpeak * offpeak_rate
-    nem_capacity = -export_kwh * rates.capacity
-    nem_network = -export_kwh * rates.network
-    nem_ict = -export_kwh * incentive
+    credited = min(export_kwh + carried_kwh, import_kwh)
+    export_peak = min(total_peak, credited)
+    export_offpeak = credited - export_peak
+    nem_peak = _money(-export_peak * peak_rate)
+    nem_offpeak = _money(-export_offpeak * offpeak_rate)
+    nem_capacity = _money(-credited * rates.capacity)
+    nem_network = _money(-credited * rates.network)
+    nem_ict = _money(-credited * incentive)
+    # TNB adds up the lines as rounded.
     credit = -(nem_peak + nem_offpeak + nem_capacity + nem_network + nem_ict)
-    cap = max(before_tax, 0.0)
-    applied = min(_money(credit), cap)
-    excess_kwh = export_kwh * (credit - cap) / credit if credit > cap else 0.0
+    applied = min(_money(credit), max(before_tax, 0.0))
 
     return Bill(
         peak=_money(charges["peak"]),
@@ -251,14 +255,15 @@ def calculate_bill(
         ict=_money(charges["ict"]),
         service_tax=service_tax,
         kwtbb=kwtbb,
-        nem_peak=_money(nem_peak),
-        nem_offpeak=_money(nem_offpeak),
-        nem_capacity=_money(nem_capacity),
-        nem_network=_money(nem_network),
-        nem_ict=_money(nem_ict),
+        nem_peak=nem_peak,
+        nem_offpeak=nem_offpeak,
+        nem_capacity=nem_capacity,
+        nem_network=nem_network,
+        nem_ict=nem_ict,
         nem_uncapped=_money(-credit),
         nem_applied=_money(-applied),
-        nem_excess_kwh=round(excess_kwh, 4),
+        nem_excess_kwh=round(max(0.0, export_kwh - import_kwh), 4),
+        nem_balance_kwh=round(export_kwh + carried_kwh - credited, 4),
         total=_money(before_tax - applied + service_tax + kwtbb),
         ict_rate=incentive,
     )

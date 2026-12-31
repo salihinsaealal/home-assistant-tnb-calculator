@@ -1,7 +1,7 @@
 // Words, numbers and states of the TNB Calculator cards. No browser needed; tested with node --test.
 // Text is plain: whoever puts it in HTML must escape it. Bills are not calculated here.
 
-export const VERSION = "5.1.0"; // Checked by tnb-cards.js.
+export const VERSION = "5.2.0"; // Checked by tnb-cards.js.
 const UNKNOWN = "—";
 const DIP = 50; // In W.
 const WATTS = { W: 1, kW: 1000 };
@@ -65,20 +65,31 @@ export function watts(state) {
   return Number.isFinite(value) ? value : null;
 }
 
-/** Live power in W. `grid` is positive when buying, and null is unknown. */
+/** What comes after the power of the home, from flow(). */
+export const orMore = ({ least }) => (least ? " or more" : "");
+
+/**
+ * Live power in W. `grid` is positive when buying, and null is unknown. With `least`, the home uses `home` or more:
+ * the solar sensor gives no reading while the sun is up.
+ */
 export function flow({ data, settings, states }) {
   let grid = watts(states[settings.grid_power]);
   if (grid !== null && settings.grid_power_reversed) grid = 0 - grid;
   let solar = data.solar ? watts(states[settings.solar_power]) : null;
   if (solar !== null) solar = Math.max(0, solar); // Inverters can report a little below 0 at night.
-  let home = null;
-  if (grid !== null) {
+  const whole = Math.round(grid ?? 0);
+  let home = null, least = false;
+  if (grid !== null && data.solar && settings.solar_power && solar === null) {
+    // The panels give nothing in the dark, so all that the home uses is bought. By day that is only a part of it.
+    const dark = states["sun.sun"]?.state === "below_horizon";
+    if (whole > 0 || (whole === 0 && dark)) home = Math.max(0, grid);
+    least = whole > 0 && !dark;
+  } else if (grid !== null) {
     // The two sensors do not report at the same moment, so the sum can dip below 0. Far below, one is wrong.
     if (data.solar) home = solar === null || grid + solar < -DIP ? null : Math.max(0, grid + solar);
     else if (grid >= 0) home = grid;
   }
-  const whole = Math.round(grid ?? 0);
-  return { grid, solar, home, dir: whole > 0 ? "in" : whole < 0 ? "out" : null };
+  return { grid, solar, home, dir: whole > 0 ? "in" : whole < 0 ? "out" : null, ...(least && { least }) };
 }
 
 const SOLAR_FROM = 40; // In W. Less is what an inverter reports at dusk.
@@ -203,7 +214,8 @@ export function headline(data, flow, now, timeZone) {
   const then = reason && `, ${reason}`;
   if (dir === null) return { title: "Not using the grid", line: data.tou ? power + then : `${power} from TNB` };
   if (dir === "out") {
-    return { title: data.export ? "Selling to TNB" : "Sending out", line: `${power} going out${then}` };
+    const title = !data.export ? "Sending out" : withoutNem(data) ? "Sending to TNB" : "Selling to TNB";
+    return { title, line: `${power} going out${then}` };
   }
   const buying = !data.tou || peak === null ? "Buying from TNB" : peak ? "Buying at the peak rate" : "Buying off-peak";
   return { title: buying, line: `${power} coming in${then}` };
@@ -215,7 +227,11 @@ const silent = (data, name) => data.meters?.[name]?.ok === false;
 
 /** Nothing is counted in this cycle because the meter is silent. Then 0 is not the usage: nobody knows it. */
 export const uncounted = (data) => silent(data, "import") && data.usage === 0;
-const unsent = (data) => silent(data, "export") && !data.nem?.exported;
+/** The energy sent to TNB in this cycle. Without NEM there is no "nem", and it stands on its own. */
+const exported = (data) => (data.nem ? data.nem.exported : data.exported);
+const unsent = (data) => silent(data, "export") && !exported(data);
+/** Export that earns no credit, because the home is not under NEM. */
+export const withoutNem = (data) => data.export && data.nem === null;
 
 /** Which of the meters in `names` give no reading, since when, and what that means. "" when all do. */
 export function silentText(data, names) {
@@ -245,9 +261,10 @@ export const totalText = (data) => money(uncounted(data) ? null : data.bill.tota
 
 /** The energy sent to TNB in this cycle, and the credit for it. */
 export function solarTexts(data) {
-  const none = unsent(data);
+  const none = unsent(data), sent = none ? UNKNOWN : energyText(exported(data));
+  if (withoutNem(data)) return { sent, credit: "", balance: "" };
   return {
-    sent: none ? UNKNOWN : energyText(data.nem.exported),
+    sent,
     // On the bill it is a line below zero. Here the name says that it is a credit.
     credit: money(none || uncounted(data) ? null : 0 - data.bill.solar_credit),
     // What this bill leaves over is part of it, so it is as unknown as the bill.
@@ -255,7 +272,27 @@ export function solarTexts(data) {
   };
 }
 
-const CREDIT = ({ export: exports }) => (exports ? "solar credit" : "credit");
+/** Whether only a part of the NEM balance expires first, and does not read the same as all of it. */
+const partExpires = ({ balance, expiring }) => expiring < balance && energyText(expiring) !== energyText(balance);
+
+/** When the NEM balance expires, or the part of it that goes first. "" without one, or when nobody knows it. */
+export function expiryText(data) {
+  const { balance, expiring, expires } = data.nem ?? {};
+  if (uncounted(data) || !(balance > 0) || !expires) return "";
+  const what = partExpires(data.nem) ? `${energyText(expiring)} of it expires` : "Expires";
+  return `${what} on ${dateText(expires)}${otherYear(expires, data.updated)}.`;
+}
+
+const LEAST_CREDIT = 0.05; // kWh. Less would be shown as 0.
+
+/** The NEM credit, for the house. In December with its end, by the day of the data. "" without any, or when nobody knows it. */
+export function nemLabel(data) {
+  const { balance, expiring, expires } = data.nem ?? {};
+  if (!data.export || uncounted(data) || !(balance >= LEAST_CREDIT)) return "";
+  const ends = data.updated.slice(5, 7) === "12" && expires?.slice(0, 4) === data.updated.slice(0, 4);
+  const part = partExpires(data.nem) ? `${energyText(expiring)} ` : "";
+  return `NEM credit ${energyText(balance)}${ends ? `, ${part}expires 31 Dec` : ""}`;
+}
 
 /** Where usage stands against the limit. `label` is the flag's text, and empty well below it. */
 export function limitText(data) {
@@ -264,8 +301,7 @@ export function limitText(data) {
   const unknown = silent(data, "import");
   if (over) {
     // Over, but nothing extra to pay, as when an AFA rebate cancels the other charges.
-    // The credit can cover a part of it, and then this is not what the bill goes up by.
-    const cost = extra ? `: ${extra > 0 ? "+" : ""}${money(extra)} ${data.extra_paid === false ? `before ${CREDIT(data)}` : "on this bill"}` : "";
+    const cost = extra ? `: ${extra > 0 ? "+" : ""}${money(extra)} on this bill` : "";
     const more = `${amount(usage - limit)} kWh over the limit`;
     return {
       title: unknown ? `At least ${more}` : more,
@@ -368,7 +404,7 @@ export function billRows(data) {
   const row = (name, value, kind = "charge") => ({ name, value, kind: value < 0 && kind !== "credit" ? "rebate" : kind });
   const extra = (name, value) => row(name, value, data.over && value > 0 ? "extra" : "charge");
   // After the export sensor is removed, the running cycle's credit still counts, so it keeps a line.
-  const credit = data.export ? "Solar credit" : data.bill.solar_credit ? "Credit from earlier this cycle" : null;
+  const credit = data.export && !withoutNem(data) ? "Solar credit" : data.bill.solar_credit ? "Credit from earlier this cycle" : null;
   return [
     row("Energy", bill.energy),
     row("Capacity and network", bill.capacity_network),
@@ -381,11 +417,16 @@ export function billRows(data) {
   ];
 }
 
-/** What passing the limit does to this bill. Empty when it does nothing. */
+/** What passing the limit does to this bill, and up to which day the usage is from TNB. Empty when there is neither. */
 export function billNote(data) {
+  const day = data.tnb_until && dateText(data.tnb_until);
+  const synced = day && (data.tnb_gaps ? `Usage from TNB up to ${day} where TNB has the hours, otherwise from your meter.` : `Usage from TNB to ${day}, from your meter since then.`);
+  return [limitNote(data), synced].filter(Boolean).join(" ");
+}
+
+function limitNote(data) {
   const { over, extra } = data, charges = "AFA, retail charge and service tax";
-  const before = data.extra_paid === false ? ` before ${CREDIT(data)}` : "";
-  if (extra) return `${charges} ${extra > 0 ? "add" : "take off"} ${money(Math.abs(extra))}${before}.`;
+  if (extra) return `${charges} ${extra > 0 ? "add" : "take off"} ${money(Math.abs(extra))}.`;
   return over || silent(data, "import") ? "" : `${charges} are RM0 up to the limit.`;
 }
 
@@ -413,14 +454,28 @@ export function dailyKwh(rows, timeZone) {
 /** The date `days` after a date. In UTC, where every day has 24 hours. */
 export const addDays = (iso, days) => new Date(Date.parse(iso) + days * DAY).toISOString().slice(0, 10);
 
-/** Each day from `from` to `to`. `statistics` holds dailyKwh() of import and export; null is no data. */
-export function dayBars(statistics, from, to) {
+/**
+ * Each day from `from` to `to`. `statistics` holds dailyKwh() of import and export; null is no data.
+ * `tnbDays` is how much of a day's import a sync took from TNB. A day that has any gets `theirs`, a part of its import.
+ */
+export function dayBars(statistics, from, to, tnbDays = {}) {
   const days = [];
   for (let day = from; day <= to; day = addDays(day, 1)) {
-    days.push({ day, import: statistics.import?.[day] ?? null, export: statistics.export?.[day] ?? null });
+    const bar = { day, import: statistics.import?.[day] ?? null, export: statistics.export?.[day] ?? null };
+    if (known(tnbDays[day]) && known(bar.import)) bar.theirs = Math.min(tnbDays[day], bar.import);
+    days.push(bar);
   }
   return days;
 }
+
+/** Whether the import of a day is from TNB, in words. "" when it is all from the meter. */
+export function sourceWords({ import: used, theirs }) {
+  if (!(theirs > 0)) return "";
+  return used - theirs < Math.min(0.05, used / 2) ? "from TNB" : "partly from TNB"; // Less is only rounding.
+}
+
+/** The same, to stand on its own. "From TNB" alone is also the way that the energy goes. */
+export const sourceText = (bar) => sourceWords(bar) && `Import figure ${sourceWords(bar)}`;
 
 /** Energy with its unit. A little is not nothing. */
 export function energyText(kwh) {
@@ -463,7 +518,8 @@ export function dayText(bar, about) {
   if (bar.import > 0) used += " from TNB";
   else if (out && bar.import !== 0) used = `from TNB ${used}`;
   const sent = out && (known(bar.export) ? `, ${out} to TNB` : `, to TNB ${out}`);
-  return `${name}: ${used}${sent}${about.after ? `. ${AFTER_GAP}` : ""}`;
+  const source = sourceText(bar);
+  return `${name}: ${used}${sent}${source && `. ${source}.`}${about.after ? `${source ? "" : "."} ${AFTER_GAP}` : ""}`;
 }
 
 /** The period of a past bill, with the year when it is not this one. */
@@ -562,7 +618,7 @@ export function cycleNumbers(cycle, data, { bars = null, before = false, sent = 
   const { bill, now } = cycle, exports = data.export, found = { cycle, now, cost: null, actual: null, summed: false, missing: 0, unsent: 0, alike: true, quiet: 0, days: 0, after: false };
   if (now) {
     const none = uncounted(data);
-    return { ...found, import: none ? null : data.usage, export: exports && !unsent(data) ? data.nem.exported : null, cost: none ? null : data.bill.total };
+    return { ...found, import: none ? null : data.usage, export: exports && !unsent(data) ? exported(data) : null, cost: none ? null : data.bill.total };
   }
   if (bill) Object.assign(found, { cost: bill.cost, actual: bill.actual_cost });
   if (!needsDays(cycle)) return { ...found, import: bill.kwh, export: exports ? bill.export_kwh : null };
@@ -617,7 +673,8 @@ export function cycleWords(numbers, exports, updated) {
     export: exports && !nothing && (sent !== 0 || used > 0) ? energyText(sent) : "",
     bill: now ? bill("Bill so far", cost) : cycle.bill ? bill("Bill", cost) : "No bill kept for this month",
     theirs: known(actual) ? bill("TNB's bill", actual) : "",
-    note: [summed && !nothing && lacking(numbers), after && AFTER_GAP].filter(Boolean).join(" "),
+    // Its days have the export of the meter, so they may not add up to this.
+    note: [summed && !nothing && lacking(numbers), after && AFTER_GAP, exports && cycle.bill?.export_from_bill && "Export from TNB's bill."].filter(Boolean).join(" "),
   };
 }
 
@@ -640,6 +697,210 @@ export function niceTop(value) {
   if (value <= 1) return 1;
   const unit = 10 ** Math.floor(Math.log10(value));
   return [1, 1.5, 2, 3, 4, 5, 6, 8, 10].map((n) => n * unit).find((n) => n >= value) ?? 10 * unit;
+}
+
+// ---- the check with TNB ----
+
+const LAST_HOUR = "23"; // Of a day. TNB has all of it when it has this one.
+const MOST = 0.6, FEW_DAYS = 3; // "Most of it" is this part of the difference, on so many days.
+/** With one decimal always, so that a pair is easy to compare. */
+export const kwhExactly = (kwh) => (kwh > 0 && kwh < 0.05 ? "less than 0.1 kWh" : `${kwh.toFixed(1)} kWh`);
+
+/** Days in words, in order: "4 and 5 January", "1 to 18 and 22 December", "30 November to 2 December". */
+export function daysText(days) {
+  const runs = [];
+  for (const day of days) {
+    const run = runs.at(-1);
+    if (run && addDays(run.at(-1), 1) === day) run.push(day);
+    else runs.push([day]);
+  }
+  const parts = runs.flatMap((run) => (run.length > 2 ? [[run[0], run.at(-1)]] : run.map((day) => [day])));
+  // A month is said once for the days that share it.
+  const words = parts.map((part, i) => {
+    const [from, to = from] = part, next = parts[i + 1], month = (iso) => iso.slice(0, 7), number = (iso) => String(Number(iso.slice(8, 10)));
+    // "29 November to 1 December and 8 December": after two months it is not clear whose the next day is.
+    const end = next && month(next.at(-1)) === month(from) ? number(to) : dateText(to);
+    return from === to ? end : `${month(from) === month(to) ? number(from) : dateText(from)} to ${end}`;
+  });
+  return words.length > 1 ? `${words.slice(0, -1).join(", ")} and ${words.at(-1)}` : words[0] ?? "";
+}
+
+const comparedDays = ({ days, unknown }) => days.filter((day) => day.tnb !== null && !unknown.includes(day.day));
+
+/** The few days with most of the difference, or none when it is spread. */
+function mostlyOn(cycle) {
+  const less = cycle.meter < cycle.tnb;
+  const off = comparedDays(cycle).map(({ day, tnb, meter }) => ({ day, kwh: (tnb - (meter ?? 0)) * (less ? 1 : -1) })).filter(({ kwh }) => kwh > 0);
+  const all = off.reduce((sum, { kwh }) => sum + kwh, 0), found = [];
+  let sum = 0;
+  for (const { day, kwh } of off.sort((a, b) => b.kwh - a.kwh).slice(0, FEW_DAYS)) {
+    if (sum >= MOST * all) break;
+    sum += kwh;
+    found.push(day);
+  }
+  return sum >= MOST * all ? found.sort() : [];
+}
+
+const sameTotals = ({ tnb, meter }) => Math.abs(meter - tnb) < 0.05;
+
+function differenceText({ tnb, meter }) {
+  const off = Math.abs(meter - tnb);
+  if (sameTotals({ tnb, meter })) return "Your meter and TNB have the same import.";
+  const part = Math.round(off / tnb * 100), share = tnb > 0 ? ` (${part || "under 1"}%)` : "";
+  return `Your meter has ${kwhExactly(off)} ${meter < tnb ? "less" : "more"} import than TNB${share}.`;
+}
+
+/** The result for a cycle in words. `check` is all that Python sent, for what is not of one cycle. */
+export function checkHeadline(cycle, check = {}) {
+  const { verdict, nothing, partly: missed, unknown } = cycle, { choose, late, until } = check;
+  if (choose) {
+    return {
+      title: "More than one TNB meter", warn: false,
+      line: `MyTNB has ${choose.length} meters. Choose the one of this home under Settings, Devices & services, TNB Calculator, Configure.`,
+    };
+  }
+  const drawn = cycle.days.some((day) => unknown.includes(day.day) && (day.meter > 0 || day.tnb > 0));
+  const left = unknown.length > 0
+    && `The comparison ${verdict === "waiting" ? "will leave" : "leaves"} out ${daysText(unknown)}. It is not known by the hour what your meter counted then.${drawn ? " The bars of these days are pale." : ""}`;
+  const behind = late && (!until || until.slice(0, 10) < cycle.end);
+  const wait = behind && `${until ? `No new data from TNB since ${dateText(until)}.` : "Its data is later than usual."} The bill goes on without it.`;
+  const say = (title, warn, ...lines) => ({ title, line: lines.filter(Boolean).join(" "), warn });
+  if (verdict === "waiting") {
+    if (cycle.days.some((day) => day.tnb !== null)) return say("Not compared yet", false, left, wait);
+    return say("Waiting for TNB", false, "TNB has sent nothing for these days yet.", wait || "Its data comes about 2 days late.", left);
+  }
+  const named = [...nothing, ...missed], same = verdict === "differs" && sameTotals(cycle);
+  const most = verdict === "differs" && !same ? mostlyOn(cycle) : [];
+  const gaps = [
+    nothing.length > 0 && `our meter has nothing for ${daysText(nothing)}.`,
+    // Of one day only this is known. On several days it is more than one hour.
+    missed.length > 0 && `our meter missed ${missed.length > 1 ? "hours on" : "at least one hour of"} ${daysText(missed)}.`,
+  ].filter(Boolean).map((words, i) => (same && i === 0 ? `The totals are the same, but y${words}` : `Y${words}`));
+  const facts = [
+    !(same && gaps.length) && differenceText(cycle),
+    // Not when the days that are named below are the same ones, or have nothing at all.
+    most.length > 0 && !(most.length === named.length && most.every((day) => named.includes(day))) && !most.every((day) => nothing.includes(day)) && `Most of it on ${daysText(most)}.`,
+    verdict === "swapped" && "TNB's usage follows your meter's export, not its import. Check the direction of the clamp. Sync repairs the import only.",
+    ...gaps, left, wait,
+  ];
+  if (verdict === "swapped") return say("Your meter looks swapped", true, ...facts);
+  if (verdict !== "tallies") return say("Differs from TNB", true, ...facts);
+  return say(nothing.length || unknown.length ? "Compared days agree with TNB" : "Tallies with TNB", false, ...facts);
+}
+
+/**
+ * A day of the check in words, and all of it in one line as `text`. `cycle` tells why the meter's figure is not whole,
+ * `until` is the last hour that TNB has, and `today` the date.
+ */
+export function checkDay(day, { cycle, until, today } = {}) {
+  const { meter, tnb } = day, is = (list) => Boolean(cycle?.[list].includes(day.day));
+  const unknown = is("unknown"), missed = is("partly"), counted = known(meter);
+  const cut = known(tnb) && !day.whole && until?.slice(0, 10) === day.day && until.slice(11, 13) !== LAST_HOUR;
+  const words = {
+    title: dayName(day.day, today, day.day === today && counted),
+    meter: counted ? kwhExactly(meter) : unknown ? "not known" : "no data",
+    tnb: known(tnb) ? kwhExactly(tnb) : "not sent yet",
+    note: [
+      unknown ? "This day is not part of the comparison, because not all of its hours are known."
+        : missed ? "Your meter missed at least one hour of this day." : counted ? "" : "Your meter has nothing for this day.",
+      cut && !unknown && "Only the hours that TNB has sent are compared.",
+    ].filter(Boolean).join(" "),
+  };
+  return { ...words, text: `${words.title}: your meter ${words.meter}, TNB ${words.tnb}${words.note && `. ${words.note}`}` };
+}
+
+/** The cycle to open with: the last closed one while TNB has nothing of the running one. */
+export function checkFirst({ cycles: { current, last } }) {
+  return last && !current?.days.some((day) => day.tnb !== null) ? "last" : "current";
+}
+
+/** The dates that are compared, or those of the cycle while there are none. */
+export function checkSpan(cycle) {
+  const days = comparedDays(cycle), start = days[0]?.day ?? cycle.start, end = days.at(-1)?.day ?? cycle.end;
+  return start === end ? dateText(start) : cycleText({ start, end });
+}
+
+// ---- the sync with TNB ----
+
+const MOST_KWH = 100000; // Of a bill, as the action takes it.
+
+/** Where the import of a cycle comes from. */
+export function sourcesText({ import: used, tnb, until, bill, gaps }) {
+  if (bill) return "All from TNB's bill.";
+  if (tnb === null) return "You have changed the import since the sync.";
+  if (!until) return "All from your meter.";
+  return used - tnb < 0.05 ? "All from TNB." : `TNB ${kwhExactly(tnb)}${gaps ? "" : ` to ${dateText(until)}`}, your meter ${kwhExactly(used - tnb)}.`;
+}
+
+/** Said under the headline, which is about the meter alone and stays the same after a sync. */
+export function usesText({ uses_tnb: uses, end, totals: { until } }) {
+  return uses ? `Your totals already use TNB's figures${until < end ? ` up to ${dateText(until)}` : ""}.` : "";
+}
+
+/** The name of a cycle of the check, which has a bill of another kind than the history. */
+export const checkName = ({ start, end }) => cycleName({ start, end }, start);
+
+const fromTo = (from, to) => (kwhExactly(from) === kwhExactly(to) ? `stays ${kwhExactly(to)}` : `changes from ${kwhExactly(from)} to ${kwhExactly(to)}`);
+
+/**
+ * What a sync will change, in words. All figures are Python's. `typed` is what the user typed of the bill, with the
+ * `answer` to it.
+ */
+export function syncText(cycle, which, { exports, typed = null }) {
+  const { totals, bill } = cycle, { before, after } = typed?.answer ?? cycle, name = checkName(cycle);
+  const used = typed ?? (which === "last" && bill && (bill.taken || bill.fits) ? bill : null), own = typed || used?.typed;
+  const taken = exports && known(used?.export);
+  const steps = used ? [["import", before.import, after.import], ...(taken ? [["export", totals.export, used.export]] : [])]
+    .map(([what, ...kwh]) => [what, ...kwh.map(kwhExactly)]) : [];
+  const same = steps.every(([, from, to]) => from === to);
+  const lines = used ? [
+    same ? `${name} already has these figures: ${steps.map(([what, , to]) => `${what} ${to}`).join(", ")}.`
+      : `${name} changes to TNB's bill: ${steps.map(([what, from, to]) => `${what} ${from === to ? `stays ${to}` : `from ${from} to ${to}`}`).join(", ")}.`,
+    // The bill of another month can have nearly the same import.
+    own ? "You typed these figures." : `MyTNB read these figures from a bill. Check that it is the one of ${name}.`,
+  ] : [`Import ${fromTo(before.import, after.import)}.`];
+  const [was, will] = [before, after].map(({ cost }) => money(cost));
+  lines.push(was === will ? `The bill stays ${will}.` : `The bill changes from ${was} to ${will}.`);
+  if (kwhExactly(before.credit) !== kwhExactly(after.credit)) lines.push(`Solar credit ${fromTo(before.credit, after.credit)}.`);
+  if (exports && !taken) lines.push("Export stays from your meter.");
+  return lines.join(" ");
+}
+
+/** How a cycle stands: synced or not, and what is still to come. */
+export function syncState({ can_sync: can, why: reason, is_new: news, synced_at: at, correcting, past_failed: failed, undo_why: stuck }, which, updated) {
+  const today = at?.slice(0, 10) === updated.slice(0, 10);
+  return [
+    at && `Synced ${when(at, updated)}${today ? ` at ${clockText(at)}` : ""}.`,
+    !can ? reason : correcting ? "" : !at ? "Nothing changes until you sync." : news ? "TNB has something new." : which === "current" && "Newer TNB data waits for your next sync.",
+    correcting && `Correcting the history in Home Assistant.${at ? " Undo waits until that is done, normally within about an hour." : ""}`,
+    failed && "The totals and the bill are right. Only the past hours in the history graphs could not be corrected.",
+    !correcting && stuck,
+  ].filter(Boolean).join(" ");
+}
+
+/** TNB's bill beside our figures: the rows of a table, none without a bill, and why it is not in use. */
+export function billTable({ totals, bill }, nem) {
+  if (!known(bill?.import)) return { rows: [], note: "" };
+  // Of a bill that fits, `why` is about the balance only: a sync works it out and does not take this one.
+  const balance = nem && !(bill.fits && bill.why);
+  const rows = [["Import", totals.import, bill.import], ["Export", totals.export, bill.export], ...(balance ? [["Solar credit", totals.credit, bill.balance]] : [])];
+  return {
+    rows: rows.filter((row) => row.slice(1).every(known)).map(([name, ...figures]) => [name, ...figures.map((kwh) => kwh.toFixed(1))]),
+    note: !bill.fits ? `Not used: ${bill.why}`
+      : [!bill.taken && "These figures of the bill are not in use yet. A sync takes them over.", bill.why].filter(Boolean).join(" "),
+  };
+}
+
+/** The typed import and export of a bill: { import, export }, {} when nothing is typed, or { problem } in words. */
+export function readBill(typed, exports) {
+  const names = exports ? ["import", "export"] : ["import"], texts = names.map((name) => typed[name].trim().replace(/\s*kwh$/i, ""))
+    // "1 350" is one number.
+    .map((text) => (/^\d{1,3}(\s\d{3})+([.,]\d*)?$/.test(text) ? text.replace(/\s/g, "") : text));
+  if (texts.every((text) => !text)) return {};
+  if (texts.some((text) => /^\d{1,3}(,\d{3})+(\.\d*)?$/.test(text))) return { problem: "Type the number without a comma, e.g. 1350." };
+  if (texts.some((text) => text && !(/^\d+([.,]\d*)?$/.test(text) && Number(text.replace(",", ".")) <= MOST_KWH))) return { problem: "This is not a number of kWh. Type it like 350." };
+  if (texts.some((text) => !text)) return { problem: "Type both the import and the export of the bill, or neither." };
+  return Object.fromEntries(names.map((name, i) => [name, Number(texts[i].replace(",", "."))]));
 }
 
 const HOUR = 3600000;

@@ -23,7 +23,29 @@ A Home Assistant integration to calculate your TNB (Tenaga Nasional Berhad) elec
 - **Persistent Storage**: Monthly data survives Home Assistant restarts, integration updates, and delete/re-add operations
 - **Smart Meter Reset Handling**: Automatically detects and handles daily/monthly meter resets
 - **Dashboard Included**: Animated cards for your home, bill, rates, history and solar, with nothing else to install
+- **Check with TNB**: Compares your meter with TNB's own figures, and can use those instead. Optional, and needs the MyTNB integration
 - **Follows TNB's Calculator**: Bills are worked out the way TNB's own online calculator does it, for both ToU and non-ToU
+
+## What's New in v5.2.0
+
+### Check your meter against TNB's own figures
+
+- **Check with TNB** — A new card shows your meter beside TNB's figures, day by day, and says if they tally. It needs the separate [MyTNB](https://github.com/feiming/homeassistant-MyTNB) integration, which is made by someone else and is optional. Without it, the card stays hidden and you miss nothing else.
+- **Sync, and Undo** — Did your meter miss some days, or was it connected the wrong way round? Press **Sync** to use TNB's import instead, at the hours in which it was used. Nothing changes until you press it, and **Undo** brings your meter's figures back.
+- **Last month too, with its bill** — The last closed month can be synced until the next one closes. Add the import and export of TNB's bill, and the month gets exactly those figures.
+- **TNB's data has its own colour** — In the **Day** view of the History card, import from TNB is green and import from your meter stays blue.
+
+**For solar homes:**
+
+- **Correct solar credit** — TNB credits your export only up to the kWh you imported. The rest goes on to the next month in kWh. Before, all of the export was credited.
+- **The NEM balance is now used** — What is left of one month lowers the next bill. It expires on 31 December, as with TNB. The house shows how much you have.
+- **Solar without NEM?** — Turn off **My solar export is under NEM** in setup or Configure. Your export is still shown, but gives no credit.
+
+**Your running bill and your NEM balance can change after this update.** The balance is worked out again from this year's bills, unless you have set it yourself since the last one. It can become lower, but never higher. Compare it with your last TNB bill, and correct it with `calibrate_nem_balance` if needed. Bills of closed months stay as they are, unless you sync the last one with TNB.
+
+**Did you paste the dashboard before?** Paste it again to get the new card, or add the card yourself. Search for "TNB" in **Add card**.
+
+How to use the check and the sync: [README](https://github.com/salihinsaealal/home-assistant-tnb-calculator#check-with-tnb).
 
 ## What's New in v5.1.0
 
@@ -65,7 +87,7 @@ Bills are calculated as in v4.5.1. Your entity IDs, their history and your total
 - **New meter?** — Choose it in Configure and keep your data. Do not delete the entry. Answer any open jump notice first.
 - **Configure works again** on current Home Assistant.
 
-**Before you update:** Home Assistant 2024.12 or newer is required. Meters in Wh or MWh start from a new baseline; correct old totals with `set_import_energy_values`. Solar credit has not been checked against a real solar bill.
+**Before you update:** Home Assistant 2024.12 or newer is required. Meters in Wh or MWh start from a new baseline; correct old totals with `set_import_energy_values`. Solar credit had not been checked against a real solar bill; since v5.2.0 it is checked, and corrected.
 
 ## What's New in v4.5.0
 
@@ -97,7 +119,7 @@ Bills are calculated as in v4.5.1. Your entity IDs, their history and your total
 
 ### Solar / NEM billing accuracy and monthly bill history
 
-- NEM export credits capped at import base charges (no negative bills).
+- NEM export credits capped at import base charges (no negative bills). Since v5.2.0 the export is credited only up to the imported kWh, as on TNB's bill.
 - New sensor: `sensor.tnb_calculator_nem_excess_kwh` (excess NEM credit carried forward).
 - New sensor: `sensor.tnb_calculator_monthly_bill` with last-12-month history in attributes.
 - New service: `tnb_calculator.calibrate_monthly_cost` for actual bill storage.
@@ -171,7 +193,7 @@ The automation will call `tnb_calculator.fetch_afa_rate` monthly with the scrape
 3. Search for "TNB Calculator"
 4. Follow the setup steps:
  - Select your **import energy sensor** (required)
- - Select your **export energy sensor** (optional, for solar users)
+ - Select your **export energy sensor** (optional, for solar users). Is your solar not under NEM? Turn off **My solar export is under NEM**
  - **Optional**: Enter your Calendarific API key to enable ToU calculations
  - Get a free API key from [Calendarific.com](https://calendarific.com)
 
@@ -184,6 +206,7 @@ The automation will call `tnb_calculator.fetch_afa_rate` monthly with the scrape
 ### Optional:
 - Export energy sensor (kWh, Wh or MWh) - for solar users
 - Calendarific API key (free) - for Time of Use calculations
+- The [MyTNB](https://github.com/feiming/homeassistant-MyTNB) integration, made by someone else - for Check with TNB
 
 ## Sensor Entities
 

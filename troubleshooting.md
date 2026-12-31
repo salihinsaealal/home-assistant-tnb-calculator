@@ -102,7 +102,11 @@ Look at `number.tnb_calculator_afa_rate`. Its `source` attribute says where the 
 ### A Card Is Missing
 - **Today's rates** is only shown with Time of Use, so with a Calendarific API key
 - **Solar** is only shown with an export sensor
-- While you edit the dashboard, both are visible and say why they are hidden
+- **Check with TNB** is only shown with the MyTNB integration, once that has data. This can take up to an hour. A dashboard from before 5.2 does not have this card yet
+- While you edit the dashboard, they are visible and say why they are hidden
+
+### Check with TNB
+- What each result means, and what to do when the past hours could not be corrected: see [Check with TNB](README.md#check-with-tnb)
 
 ### No Moving Light or Watts on the House
 - Choose the **Grid power sensor** in Configure > **Dashboard cards**. It must report W or kW
